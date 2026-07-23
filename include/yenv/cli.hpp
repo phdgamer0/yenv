@@ -10,6 +10,7 @@ namespace yenv {
         // Command handlers
         void handleInstall(const std::vector<std::string>& args);
         void handleInit(const std::vector<std::string>& args);
+        void handleBuild(const std::vector<std::string>& args);
         void handleRun(const std::vector<std::string>& args);
         void handleUpdate(const std::vector<std::string>& args);
 

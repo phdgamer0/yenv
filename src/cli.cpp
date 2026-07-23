@@ -11,13 +11,48 @@ using json = nlohmann::json;
 namespace yenv {
 namespace cli {
 
+void resolveProjectPath(std::vector<std::string>& args) {
+    for (auto it = args.begin(); it != args.end(); ++it) {
+        if (fs::is_directory(*it) && fs::exists(*it + "/ymm.json")) {
+            fs::current_path(*it);
+            args.erase(it);
+            return;
+        }
+    }
+}
+
+std::string getLatestCommitHash(const std::string& repoUrl) {
+    std::string out = utils::execCommandWithOutput("git ls-remote " + repoUrl + " HEAD");
+    size_t space = out.find_first_of(" \t");
+    if (space != std::string::npos) {
+        return out.substr(0, space);
+    }
+    return "";
+}
+
+std::string getCachedHash(const std::string& name) {
+    std::string path = utils::getGlobalDir() + "/" + name + "_commit.txt";
+    if (!fs::exists(path)) return "";
+    std::ifstream f(path);
+    std::string hash;
+    f >> hash;
+    return hash;
+}
+
+void setCachedHash(const std::string& name, const std::string& hash) {
+    std::string path = utils::getGlobalDir() + "/" + name + "_commit.txt";
+    std::ofstream f(path);
+    f << hash;
+}
+
 void printHelp() {
     std::cout << utils::BOLD << utils::CYAN << "Yenv - Ymm Package & Language Manager\n" << utils::RESET;
     std::cout << "Usage: yenv <command> [options]\n\n";
     std::cout << "Commands:\n";
     std::cout << "  install ymm      Globally installs the Ymm compiler toolchain.\n";
     std::cout << "  init <name>      Initializes a new Ymm project.\n";
-    std::cout << "  run              Runs the current Ymm project based on ymm.json.\n";
+    std::cout << "  build [mode]     Builds the project (modes: dev, release).\n";
+    std::cout << "  run [mode]       Runs the project (modes: default, dev, release).\n";
     std::cout << "  update           Updates Yenv and the Ymm toolchain.\n";
     std::cout << "  help             Shows this help message.\n";
 }
@@ -112,6 +147,10 @@ void handleInstall(const std::vector<std::string>& args) {
     utils::success("Ymm installed successfully!");
     utils::info("Make sure to add " + binDir + " to your PATH environment variable.");
     std::cout << utils::YELLOW << "export PATH=\"$HOME/.yenv/bin:$PATH\"\n" << utils::RESET;
+    
+    // Save the hash so update knows we are at latest
+    std::string latestHash = getLatestCommitHash("https://github.com/phdgamer0/y---lang.git");
+    if (!latestHash.empty()) setCachedHash("ymm", latestHash);
 }
 
 void handleInit(const std::vector<std::string>& args) {
@@ -152,7 +191,10 @@ void handleInit(const std::vector<std::string>& args) {
     utils::info("Run 'cd " + projName + " && yenv run' to start.");
 }
 
-void handleRun(const std::vector<std::string>& args) {
+void handleBuild(const std::vector<std::string>& args_in) {
+    std::vector<std::string> args = args_in;
+    resolveProjectPath(args);
+
     if (!fs::exists("ymm.json")) {
         utils::error("No ymm.json found in the current directory.");
         return;
@@ -164,22 +206,104 @@ void handleRun(const std::vector<std::string>& args) {
     std::string entry = data["project"]["entry_point"];
     std::string name = data["project"]["name"];
 
-    utils::header("Running " + name);
+    std::string binPath = utils::getGlobalDir() + "/bin/y_lang_new";
+#ifdef _WIN32
+    binPath += ".exe";
+#endif
+    if (!fs::exists(binPath)) binPath = "y_lang_new"; 
+
+    std::string buildMode = "dev";
+    size_t argStart = 0;
+    if (!args.empty() && (args[0] == "dev" || args[0] == "release")) {
+        buildMode = args[0];
+        argStart = 1;
+    }
+
+    utils::header("Building " + name + " in " + buildMode + " mode...");
+
+    std::string cmd;
+    if (buildMode == "dev") {
+        cmd = "\"" + binPath + "\" -c -h " + entry;
+    } else {
+        cmd = "\"" + binPath + "\" -c " + entry;
+    }
+
+    for (size_t i = argStart; i < args.size(); ++i) {
+        cmd += " " + args[i];
+    }
+
+    int res = system(cmd.c_str());
+    if (res != 0) {
+        utils::error("Build failed with code " + std::to_string(res));
+    } else {
+        fs::create_directories("build");
+        fs::path p(entry);
+        std::string stem = p.stem().string();
+        std::string ext = (buildMode == "dev") ? ".yb" : ".ymc";
+        std::string outPath = stem + ext;
+        if (fs::exists(outPath)) {
+            // Use copy and remove for cross-device support just in case, though rename is fine locally
+            fs::rename(outPath, "build/" + outPath);
+        }
+        utils::success("Build completed. Output saved to build/" + outPath);
+    }
+}
+
+void handleRun(const std::vector<std::string>& args_in) {
+    std::vector<std::string> args = args_in;
+    resolveProjectPath(args);
+
+    if (!fs::exists("ymm.json")) {
+        utils::error("No ymm.json found in the current directory.");
+        return;
+    }
+
+    std::ifstream f("ymm.json");
+    json data = json::parse(f);
+    
+    std::string entry = data["project"]["entry_point"];
+    std::string name = data["project"]["name"];
 
     std::string binPath = utils::getGlobalDir() + "/bin/y_lang_new";
 #ifdef _WIN32
     binPath += ".exe";
 #endif
+    if (!fs::exists(binPath)) binPath = "y_lang_new"; 
 
-    if (!fs::exists(binPath)) {
-        // Fallback for dev mode
-        binPath = "y_lang_new"; 
+    std::string runMode = "default";
+    size_t argStart = 0;
+    if (!args.empty() && (args[0] == "dev" || args[0] == "release")) {
+        runMode = args[0];
+        argStart = 1;
+    }
+    
+    std::string targetFile = entry;
+    fs::path p(entry);
+    std::string stem = p.stem().string();
+
+    if (runMode == "dev") {
+        targetFile = "build/" + stem + ".yb";
+        if (!fs::exists(targetFile)) {
+            utils::info("File " + targetFile + " not found. Building it first...");
+            std::vector<std::string> buildArgs = {"dev"};
+            handleBuild(buildArgs);
+        }
+    } else if (runMode == "release") {
+        targetFile = "build/" + stem + ".ymc";
+        if (!fs::exists(targetFile)) {
+            utils::info("File " + targetFile + " not found. Building it first...");
+            std::vector<std::string> buildArgs = {"release"};
+            handleBuild(buildArgs);
+        }
     }
 
-    std::string cmd = "\"" + binPath + "\" " + entry;
-    // We could append includes here if y_lang_new supports -I
+    utils::header("Running " + targetFile);
     
-    // Execute interactively
+    std::string cmd = "\"" + binPath + "\" " + targetFile;
+    for (size_t i = argStart; i < args.size(); ++i) {
+        cmd += " " + args[i];
+    }
+    
     int res = system(cmd.c_str());
     if (res != 0) {
         utils::error("Process exited with code " + std::to_string(res));
@@ -189,11 +313,61 @@ void handleRun(const std::vector<std::string>& args) {
 }
 
 void handleUpdate(const std::vector<std::string>& args) {
-    utils::header("Updating Yenv and Ymm Toolchain...");
-    // Just trigger install again for simplicity in this prototype
-    std::vector<std::string> instArgs = {"ymm"};
-    handleInstall(instArgs);
-    utils::success("Update complete.");
+    utils::header("Checking for updates...");
+    
+    std::string ymmUrl = "https://github.com/phdgamer0/y---lang.git";
+    std::string yenvUrl = "https://github.com/phdgamer0/yenv.git";
+
+    std::string localYmmHash = getCachedHash("ymm");
+    std::string localYenvHash = getCachedHash("yenv");
+
+    utils::info("Fetching remote commit hashes...");
+    std::string remoteYmmHash = getLatestCommitHash(ymmUrl);
+    std::string remoteYenvHash = getLatestCommitHash(yenvUrl);
+
+    bool updatedYmm = false;
+    if (remoteYmmHash.empty()) {
+        utils::error("Could not fetch remote hash for Ymm.");
+    } else if (localYmmHash == remoteYmmHash) {
+        utils::success("Ymm is already at the latest version.");
+    } else {
+        utils::info("Ymm update available! Updating...");
+        std::vector<std::string> instArgs = {"ymm"};
+        handleInstall(instArgs);
+        updatedYmm = true;
+    }
+
+    bool updatedYenv = false;
+    if (remoteYenvHash.empty()) {
+        utils::error("Could not fetch remote hash for Yenv.");
+    } else if (localYenvHash == remoteYenvHash) {
+        utils::success("Yenv is already at the latest version.");
+    } else {
+        utils::info("Yenv update available! Updating...");
+        std::string tempDir = utils::getGlobalDir() + "/temp_yenv";
+        if (fs::exists(tempDir)) fs::remove_all(tempDir);
+        std::string cloneCmd = "git clone " + yenvUrl + " \"" + tempDir + "\" --progress";
+        if (utils::execCommand(cloneCmd, false)) {
+            utils::info("Building and installing new Yenv...");
+            std::string makeCmd = "cd \"" + tempDir + "\" && make && make install";
+            if (utils::execCommand(makeCmd, false)) {
+                setCachedHash("yenv", remoteYenvHash);
+                utils::success("Yenv updated successfully!");
+                updatedYenv = true;
+            } else {
+                utils::error("Failed to build Yenv update.");
+            }
+        } else {
+            utils::error("Failed to clone Yenv for update.");
+        }
+        if (fs::exists(tempDir)) fs::remove_all(tempDir);
+    }
+
+    if (updatedYmm || updatedYenv) {
+        utils::success("All updates completed successfully.");
+    } else {
+        utils::info("Everything is up to date!");
+    }
 }
 
 int run(int argc, char** argv) {
@@ -210,6 +384,7 @@ int run(int argc, char** argv) {
 
     if (command == "install") handleInstall(args);
     else if (command == "init") handleInit(args);
+    else if (command == "build") handleBuild(args);
     else if (command == "run") handleRun(args);
     else if (command == "update") handleUpdate(args);
     else if (command == "help" || command == "--help") printHelp();

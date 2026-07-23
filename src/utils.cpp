@@ -44,6 +44,21 @@ bool execCommand(const std::string& cmd, bool silent) {
     return res == 0;
 }
 
+std::string execCommandWithOutput(const std::string& cmd) {
+    std::string result;
+    result.reserve(4096); // Pre-allocate to improve speed
+    FILE* pipe = popen(cmd.c_str(), "r");
+    if (!pipe) return result;
+    char buffer[4096];
+    while (fgets(buffer, sizeof(buffer), pipe) != nullptr) {
+        result += buffer;
+    }
+    pclose(pipe);
+    // Trim trailing newline
+    if (!result.empty() && result.back() == '\n') result.pop_back();
+    return result;
+}
+
 bool createDir(const std::string& path) {
     return execCommand("mkdir -p \"" + path + "\"", true);
 }

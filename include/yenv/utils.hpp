@@ -27,6 +27,9 @@ namespace utils {
     // Executes a shell command and optionally streams output
     bool execCommand(const std::string& cmd, bool silent = false);
 
+    // Executes a shell command and returns its stdout
+    std::string execCommandWithOutput(const std::string& cmd);
+
     // Ensures directory exists
     bool createDir(const std::string& path);
 
