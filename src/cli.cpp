@@ -58,8 +58,72 @@ void printHelp() {
 }
 
 void handleInstall(const std::vector<std::string>& args) {
-    if (args.empty() || args[0] != "ymm") {
-        utils::error("Invalid install target. Try 'yenv install ymm'.");
+    if (args.empty()) {
+        utils::error("Missing install target. Try 'yenv install ymm' or 'yenv install <libname>'.");
+        return;
+    }
+
+    std::string libName = args[0];
+    if (libName != "ymm") {
+        std::string globalDir = utils::getGlobalDir();
+        std::string libDir = globalDir + "/src/y-lib-" + libName;
+        
+        utils::header("Installing external library: " + libName + "...");
+        fs::create_directories(globalDir + "/src");
+        
+        bool needsClone = true;
+        if (fs::exists(libDir)) {
+            utils::info("Library directory already exists. Pulling latest changes...");
+            std::string pullCmd = "cd \"" + libDir + "\" && git pull";
+            if (utils::execCommand(pullCmd, false)) {
+                needsClone = false;
+            } else {
+                utils::warn("Git pull failed. Cleaning up for a fresh clone...");
+                fs::remove_all(libDir);
+            }
+        }
+
+        if (needsClone) {
+            utils::info("Fetching latest " + libName + " source from GitHub...");
+            std::string cloneCmd = "git clone https://github.com/phdgamer0/y-lib-" + libName + ".git \"" + libDir + "\" --progress";
+            if (!utils::execCommand(cloneCmd, false)) {
+                utils::error("Failed to clone " + libName + " repository.");
+                return;
+            }
+        }
+
+        utils::info("Configuring CMake...");
+        std::string cmakeCmd = "cd \"" + libDir + "\" && cmake -B build -DCMAKE_BUILD_TYPE=Release";
+        if (!utils::execCommand(cmakeCmd, false)) {
+            utils::error("CMake configuration failed.");
+            return;
+        }
+
+        utils::info("Compiling library...");
+        std::string buildCmd = "cd \"" + libDir + "\" && cmake --build build --config Release -j 4";
+        if (!utils::execCommand(buildCmd, false)) {
+            utils::error("Compilation failed.");
+            return;
+        }
+
+        utils::info("Installing shared library...");
+        std::string outLibDir = globalDir + "/lib";
+        fs::create_directories(outLibDir);
+        
+#ifdef _WIN32
+        std::string libFile = libDir + "/build/y-" + libName + ".dll";
+        std::string destFile = outLibDir + "/y-" + libName + ".dll";
+#else
+        std::string libFile = libDir + "/build/liby-" + libName + ".so";
+        std::string destFile = outLibDir + "/liby-" + libName + ".so";
+#endif
+        
+        if (fs::exists(libFile)) {
+            fs::copy_file(libFile, destFile, fs::copy_options::overwrite_existing);
+            utils::success("Library " + libName + " installed successfully!");
+        } else {
+            utils::error("Could not find compiled shared library for " + libName);
+        }
         return;
     }
 
