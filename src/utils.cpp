@@ -1,8 +1,14 @@
 #include "yenv/utils.hpp"
 #include <iostream>
 #include <cstdlib>
-#include <sys/stat.h>
-#include <unistd.h>
+#include <cstdio>
+#include <filesystem>
+#ifdef _WIN32
+#define popen _popen
+#define pclose _pclose
+#else
+#include <sys/wait.h>
+#endif
 #include <iomanip>
 
 namespace yenv {
@@ -35,13 +41,46 @@ bool downloadFile(const std::string& url, const std::string& dest) {
     return res == 0;
 }
 
+int runCommand(const std::string& cmd) {
+    int res = system(cmd.c_str());
+    if (res == -1) return 127;
+#ifndef _WIN32
+    if (WIFEXITED(res)) return WEXITSTATUS(res);
+    if (WIFSIGNALED(res)) return 128 + WTERMSIG(res);
+#endif
+    return res;
+}
+
 bool execCommand(const std::string& cmd, bool silent) {
     std::string final_cmd = cmd;
     if (silent) {
+#ifdef _WIN32
+        final_cmd += " > NUL 2>&1";
+#else
         final_cmd += " > /dev/null 2>&1";
+#endif
     }
-    int res = system(final_cmd.c_str());
-    return res == 0;
+    return runCommand(final_cmd) == 0;
+}
+
+bool isValidName(const std::string& s) {
+    if (s.empty()) return false;
+    for (unsigned char c : s) {
+        if (!isalnum(c) && c != '_' && c != '-') return false;
+    }
+    return true;
+}
+
+bool isValidRef(const std::string& s) {
+    if (s.empty() || s[0] == '-' || s.find("..") != std::string::npos) return false;
+    for (unsigned char c : s) {
+        if (!isalnum(c) && c != '.' && c != '_' && c != '/' && c != '-') return false;
+    }
+    return true;
+}
+
+bool isSafeArg(const std::string& s) {
+    return s.find_first_of("\"`$;&|<>\n\r") == std::string::npos;
 }
 
 std::string execCommandWithOutput(const std::string& cmd) {
@@ -60,12 +99,23 @@ std::string execCommandWithOutput(const std::string& cmd) {
 }
 
 bool createDir(const std::string& path) {
-    return execCommand("mkdir -p \"" + path + "\"", true);
+    std::error_code ec;
+    std::filesystem::create_directories(path, ec);
+    return !ec;
 }
 
 std::string getGlobalDir() {
+#ifdef _WIN32
+    const char* home = getenv("USERPROFILE");
+    if (!home) home = getenv("HOME");
+#else
     const char* home = getenv("HOME");
-    if (!home) return "/tmp/.yenv";
+    if (!home) home = getenv("USERPROFILE");
+#endif
+    if (!home || !*home) {
+        error("Neither HOME nor USERPROFILE is set; using ./.yenv");
+        return (std::filesystem::current_path() / ".yenv").string();
+    }
     return std::string(home) + "/.yenv";
 }
 

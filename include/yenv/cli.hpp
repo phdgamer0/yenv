@@ -7,12 +7,12 @@ namespace yenv {
 
         void printHelp();
         
-        // Command handlers
-        void handleInstall(const std::vector<std::string>& args);
-        void handleInit(const std::vector<std::string>& args);
-        void handleBuild(const std::vector<std::string>& args);
-        void handleRun(const std::vector<std::string>& args);
-        void handleUpdate(const std::vector<std::string>& args);
+        // Command handlers (return process exit code, 0 = success)
+        int handleInstall(const std::vector<std::string>& args);
+        int handleInit(const std::vector<std::string>& args);
+        int handleBuild(const std::vector<std::string>& args);
+        int handleRun(const std::vector<std::string>& args);
+        int handleUpdate(const std::vector<std::string>& args);
 
         // Main entry router
         int run(int argc, char** argv);

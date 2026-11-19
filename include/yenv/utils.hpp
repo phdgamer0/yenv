@@ -27,6 +27,14 @@ namespace utils {
     // Executes a shell command and optionally streams output
     bool execCommand(const std::string& cmd, bool silent = false);
 
+    // Runs a shell command and returns its exit code (127 if it could not start)
+    int runCommand(const std::string& cmd);
+
+    // Input validation for anything that ends up in a shell string
+    bool isValidName(const std::string& s);  // ^[A-Za-z0-9_-]+$
+    bool isValidRef(const std::string& s);   // ^[A-Za-z0-9._/-]+$, no "..", no leading '-'
+    bool isSafeArg(const std::string& s);    // no " ` $ ; & | < > or newlines
+
     // Executes a shell command and returns its stdout
     std::string execCommandWithOutput(const std::string& cmd);
 
