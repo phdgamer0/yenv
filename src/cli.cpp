@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <thread>
 #include "yenv/cli.hpp"
 #include "yenv/utils.hpp"
 #include <iostream>
@@ -70,7 +71,9 @@ bool cmakeBuild(const std::string& dir, const std::string& extraArgs = "") {
         return false;
     }
     utils::info("Compiling...");
-    if (!utils::execCommand("cmake --build " + q(dir + "/build") + " --config Release --parallel", false)) {
+    // bare --parallel means unlimited jobs with make, which runs CI runners out of memory
+    unsigned jobs = std::max(1u, std::thread::hardware_concurrency());
+    if (!utils::execCommand("cmake --build " + q(dir + "/build") + " --config Release --parallel " + std::to_string(jobs), false)) {
         utils::error("Compilation failed.");
         return false;
     }
