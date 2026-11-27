@@ -37,11 +37,14 @@ void header(const std::string& msg) {
 bool downloadFile(const std::string& url, const std::string& dest) {
     // Cross platform curl execution with exquisite progress bar
     std::string cmd = "curl -L -# -o \"" + dest + "\" \"" + url + "\"";
+    std::cout.flush();
     int res = system(cmd.c_str());
     return res == 0;
 }
 
 int runCommand(const std::string& cmd) {
+    std::cout.flush(); // our header must not appear after the child's output when piped
+    std::cerr.flush();
     int res = system(cmd.c_str());
     if (res == -1) return 127;
 #ifndef _WIN32

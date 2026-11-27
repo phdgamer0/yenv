@@ -15,7 +15,7 @@ With Yenv, you'll never have to worry about manual CMake builds or resolving rel
 
 ## Features
 
-- **Global Toolchain Management:** Install the entire Ymm toolchain and dynamically linked dependencies (`_deps`) globally. The `y_lang_new` compiler and all its documentation become accessible from anywhere on your system.
+- **Global Toolchain Management:** Install the entire Ymm toolchain and dynamically linked dependencies (`_deps`) globally. The `ymm` compiler and all its documentation become accessible from anywhere on your system.
 - **Smart Incremental Updates:** `yenv update` queries GitHub for the latest commit hashes. If a new version is available, it performs an in-place `git pull` and incrementally recompiles your environment, saving you from downloading gigabytes of unchanged CMake dependencies!
 - **Project Scaffolding:** Generate a standard directory structure and a flexible `ymm.json` manifest with a single command.
 - **Flawless Execution Contexts:** You can run your `.ymm`, `.yb`, or `.ymc` scripts from anywhere. Yenv seamlessly detects project boundaries and anchors the Current Working Directory (CWD) to your project root, ensuring that your relative paths (`../assets/img.png`) **never break**.
@@ -44,7 +44,7 @@ To download and install the Ymm compiler globally:
 ```bash
 yenv install ymm
 ```
-This fetches the latest `y---lang` repository, compiles it, caches the commit hash, and places `y_lang_new` in `~/.yenv/bin/`. (Make sure `~/.yenv/bin` is in your system `$PATH`!). It also copies all Doxygen man-pages to `~/Documents/y_lang_docs` for your LSP to read dynamically.
+This fetches the latest `y---lang` repository, compiles it, caches the commit hash, and places `ymm` in `~/.yenv/bin/`. (Make sure `~/.yenv/bin` is in your system `$PATH`!). It also copies all Doxygen man-pages to `~/Documents/y_lang_docs` for your LSP to read dynamically.
 
 ### 2. Initializing a New Project
 ```bash
@@ -52,7 +52,7 @@ yenv init my_awesome_project
 ```
 This creates a new folder containing:
 - `src/main.ymm`: Your entry point.
-- `ymm.json`: The project manifest where you can define `include_paths` and external `dependencies`.
+- `ymm.json`: The project manifest where `dependencies` lists the libraries `yenv install` fetches.
 
 ### 3. Building Your Project
 Yenv automatically routes outputs to the `build/` folder.
@@ -80,7 +80,7 @@ If a newer version exists, it will intelligently perform an incremental updateâ€
 ## Project Structure (Under the Hood)
 
 Yenv relies on a standard global directory located at `~/.yenv/`:
-- `~/.yenv/bin/`: Contains the global executables (`y_lang_new`).
+- `~/.yenv/bin/`: Contains the global executables (`ymm`).
 - `~/.yenv/toolchain/`: The active, cloned git repository of the Ymm language, preserving your CMake `_deps` cache.
 - `~/.yenv/ymm_commit.txt`: The cached hash of your current Ymm installation.
 - `~/.yenv/yenv_commit.txt`: The cached hash of your current Yenv installation.

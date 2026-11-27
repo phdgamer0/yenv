@@ -99,6 +99,8 @@ bool readProject(json& data, std::string& entry, std::string& name) {
         utils::error(std::string("Invalid ymm.json: ") + e.what());
         return false;
     }
+    if (data.contains("compiler_options") && data["compiler_options"].contains("include_paths"))
+        utils::warn("ymm.json: compiler_options.include_paths is ignored (ymm has no include path option; imports look in ./, build/ and ~/.yenv/lib).");
     if (entry.empty() || !utils::isSafeArg(entry)) {
         utils::error("Unsafe or empty entry_point in ymm.json.");
         return false;
@@ -345,7 +347,6 @@ int handleInit(const std::vector<std::string>& args) {
     j["project"]["version"] = "0.1.0";
     j["project"]["entry_point"] = "src/main.ymm";
     j["dependencies"] = json::object();
-    j["compiler_options"]["include_paths"] = json::array({"include/", "src/"});
 
     std::ofstream jsonFile(projName + "/ymm.json");
     jsonFile << j.dump(4);
