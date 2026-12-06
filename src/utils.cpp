@@ -3,13 +3,14 @@
 #include <cstdlib>
 #include <cstdio>
 #include <filesystem>
-#ifdef _WIN32
-#define popen _popen
-#define pclose _pclose
-#else
+#ifndef _WIN32
 #include <sys/wait.h>
+#include <spawn.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <cerrno>
+extern char** environ;
 #endif
-#include <iomanip>
 
 namespace yenv {
 namespace utils {
@@ -34,37 +35,84 @@ void header(const std::string& msg) {
     std::cout << "\n" << BOLD << MAGENTA << "==> " << msg << RESET << "\n";
 }
 
-bool downloadFile(const std::string& url, const std::string& dest) {
-    // Cross platform curl execution with exquisite progress bar
-    std::string cmd = "curl -L -# -o \"" + dest + "\" \"" + url + "\"";
-    std::cout.flush();
-    int res = system(cmd.c_str());
-    return res == 0;
-}
-
-int runCommand(const std::string& cmd) {
-    std::cout.flush(); // our header must not appear after the child's output when piped
-    std::cerr.flush();
-    int res = system(cmd.c_str());
-    if (res == -1) return 127;
-#ifndef _WIN32
-    if (WIFEXITED(res)) return WEXITSTATUS(res);
-    if (WIFSIGNALED(res)) return 128 + WTERMSIG(res);
-#endif
-    return res;
-}
-
-bool execCommand(const std::string& cmd, bool silent) {
-    std::string final_cmd = cmd;
-    if (silent) {
+// Processes run from an argument vector: no shell ever sees these strings.
 #ifdef _WIN32
-        final_cmd += " > NUL 2>&1";
-#else
-        final_cmd += " > /dev/null 2>&1";
-#endif
+// shortcut: Windows path quotes each arg and rejects embedded quotes; untested, upgrade to CreateProcessW if needed
+static bool winLine(const Argv& a, std::string& line) {
+    for (const auto& x : a) {
+        if (x.find('"') != std::string::npos) return false;
+        line += (line.empty() ? "\"" : " \"") + x + "\"";
     }
-    return runCommand(final_cmd) == 0;
+    return true;
 }
+int runArgs(const Argv& a) {
+    std::cout.flush(); std::cerr.flush();
+    std::string line;
+    if (a.empty() || !winLine(a, line)) return 127;
+    int r = system(("\"" + line + "\"").c_str());
+    return r == -1 ? 127 : r;
+}
+bool captureArgs(const Argv& a, std::string& out) {
+    out.clear();
+    std::string line;
+    if (a.empty() || !winLine(a, line)) return false;
+    FILE* p = _popen(("\"" + line + " 2>NUL\"").c_str(), "r");
+    if (!p) return false;
+    char buf[4096];
+    while (fgets(buf, sizeof buf, p)) out += buf;
+    int rc = _pclose(p);
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
+    return rc == 0;
+}
+#else
+static int spawnArgs(const Argv& a, int outFd) {
+    if (a.empty()) return 127;
+    std::vector<char*> av;
+    for (const auto& x : a) av.push_back(const_cast<char*>(x.c_str()));
+    av.push_back(nullptr);
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    if (outFd >= 0) {
+        posix_spawn_file_actions_adddup2(&fa, outFd, 1);
+        posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
+        posix_spawn_file_actions_addclose(&fa, outFd);
+    }
+    pid_t pid;
+    int rc = posix_spawnp(&pid, av[0], &fa, nullptr, av.data(), environ);
+    posix_spawn_file_actions_destroy(&fa);
+    if (rc != 0) return 127;
+    return pid;
+}
+static int waitCode(pid_t pid) {
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0) if (errno != EINTR) return 127;
+    if (WIFEXITED(st)) return WEXITSTATUS(st);
+    if (WIFSIGNALED(st)) return 128 + WTERMSIG(st);
+    return 127;
+}
+int runArgs(const Argv& a) {
+    std::cout.flush(); std::cerr.flush(); // our header must not appear after the child's output when piped
+    int pid = spawnArgs(a, -1);
+    return pid == 127 ? 127 : waitCode(pid);
+}
+bool captureArgs(const Argv& a, std::string& out) {
+    out.clear();
+    int fd[2];
+    if (pipe(fd) != 0) return false;
+    std::cout.flush(); std::cerr.flush();
+    int pid = spawnArgs(a, fd[1]);
+    close(fd[1]);
+    if (pid == 127) { close(fd[0]); return false; }
+    char buf[4096];
+    ssize_t n;
+    while ((n = read(fd[0], buf, sizeof buf)) > 0 || (n < 0 && errno == EINTR)) if (n > 0) out.append(buf, n);
+    close(fd[0]);
+    while (!out.empty() && out.back() == '\n') out.pop_back();
+    return waitCode(pid) == 0;
+}
+#endif
+
+bool execArgs(const Argv& a) { return runArgs(a) == 0; }
 
 bool isValidName(const std::string& s) {
     if (s.empty()) return false;
@@ -80,25 +128,6 @@ bool isValidRef(const std::string& s) {
         if (!isalnum(c) && c != '.' && c != '_' && c != '/' && c != '-') return false;
     }
     return true;
-}
-
-bool isSafeArg(const std::string& s) {
-    return s.find_first_of("\"`$;&|<>\n\r") == std::string::npos;
-}
-
-std::string execCommandWithOutput(const std::string& cmd) {
-    std::string result;
-    result.reserve(4096); // Pre-allocate to improve speed
-    FILE* pipe = popen(cmd.c_str(), "r");
-    if (!pipe) return result;
-    char buffer[4096];
-    while (fgets(buffer, sizeof(buffer), pipe) != nullptr) {
-        result += buffer;
-    }
-    pclose(pipe);
-    // Trim trailing newline
-    if (!result.empty() && result.back() == '\n') result.pop_back();
-    return result;
 }
 
 bool createDir(const std::string& path) {

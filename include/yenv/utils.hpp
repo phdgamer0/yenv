@@ -1,6 +1,7 @@
 #pragma once
 #include <string>
 #include <iostream>
+#include <vector>
 
 namespace yenv {
 namespace utils {
@@ -21,22 +22,18 @@ namespace utils {
     void error(const std::string& msg);
     void header(const std::string& msg);
 
-    // Downloads a file from url to dest with a beautiful UTF-8 progress bar
-    bool downloadFile(const std::string& url, const std::string& dest);
-    
-    // Executes a shell command and optionally streams output
-    bool execCommand(const std::string& cmd, bool silent = false);
+    using Argv = std::vector<std::string>;
 
-    // Runs a shell command and returns its exit code (127 if it could not start)
-    int runCommand(const std::string& cmd);
+    // Run a program from an argument vector (no shell). Output goes to the terminal.
+    // runArgs returns the exit code (127 if it could not start); execArgs is "exit code == 0".
+    int runArgs(const Argv& argv);
+    bool execArgs(const Argv& argv);
+    // Same, but stdout is captured (trailing newline trimmed) and stderr is dropped. True on exit code 0.
+    bool captureArgs(const Argv& argv, std::string& out);
 
-    // Input validation for anything that ends up in a shell string
+    // Input validation for anything that becomes a path or a git ref
     bool isValidName(const std::string& s);  // ^[A-Za-z0-9_-]+$
     bool isValidRef(const std::string& s);   // ^[A-Za-z0-9._/-]+$, no "..", no leading '-'
-    bool isSafeArg(const std::string& s);    // no " ` $ ; & | < > or newlines
-
-    // Executes a shell command and returns its stdout
-    std::string execCommandWithOutput(const std::string& cmd);
 
     // Ensures directory exists
     bool createDir(const std::string& path);

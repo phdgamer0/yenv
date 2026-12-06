@@ -1,4 +1,9 @@
 #include <algorithm>
+#include <cstdio>
+#include <map>
+#include <set>
+#include <sstream>
+#include <stdexcept>
 #include <thread>
 #include "yenv/cli.hpp"
 #include "yenv/utils.hpp"
@@ -23,16 +28,7 @@ void resolveProjectPath(std::vector<std::string>& args) {
     }
 }
 
-std::string getLatestCommitHash(const std::string& repoUrl) {
-    std::string out = utils::execCommandWithOutput("git ls-remote \"" + repoUrl + "\" HEAD");
-    size_t space = out.find_first_of(" \t");
-    if (space != std::string::npos) {
-        return out.substr(0, space);
-    }
-    return "";
-}
-
-static std::string q(const std::string& s) { return "\"" + s + "\""; }
+using utils::Argv;
 
 std::string exeName(const std::string& base) {
 #ifdef _WIN32
@@ -42,46 +38,522 @@ std::string exeName(const std::string& base) {
 #endif
 }
 
-// Clone dir if absent, otherwise update it. Never deletes an existing install.
-bool syncRepo(const std::string& dir, const std::string& url, const std::string& ref) {
-    if (fs::exists(dir)) {
-        utils::info("Already present. Updating...");
-        std::string g = "git -C " + q(dir);
-        bool ok = ref.empty() ? utils::execCommand(g + " pull", false)
-                              : (utils::execCommand(g + " fetch --tags", false) &&
-                                 utils::execCommand(g + " checkout " + q(ref), false));
-        if (!ok) utils::error("Update failed. Keeping the existing install at " + dir);
-        return ok;
-    }
-    std::string cmd = "git clone " + q(url) + " " + q(dir) + " --progress";
-    if (!ref.empty()) cmd += " --branch " + q(ref);
-    if (!utils::execCommand(cmd, false)) {
-        utils::error("Failed to clone " + url);
-        std::error_code ec;
-        fs::remove_all(dir, ec);
-        return false;
-    }
+static std::string G() { return utils::getGlobalDir(); }
+static std::string homeDir() { return fs::path(G()).parent_path().string(); }
+
+// ---------------------------------------------------------------- repositories
+// One table: component key -> repository name. Libraries not listed are "y-lib-<name>".
+static const std::map<std::string, std::string> kRepos = {
+    {"ymm", "y---lang"}, {"kit", "y-lib-kit"}, {"lsp", "ymm-lsp"},
+    {"editors", "vscode-support-for-y--"}, {"yenv", "yenv"},
+    {"lib:crypto", "y-lib-cryppto"}, // spelled so on GitHub
+};
+static const std::vector<std::string> kLibs = {"raylib", "sdl3", "audio", "tui", "httplib", "crypto", "json", "qrgen", "opennn"};
+
+static bool isLib(const std::string& key) { return key.rfind("lib:", 0) == 0; }
+
+static std::string repoOf(const std::string& key) {
+    auto it = kRepos.find(key);
+    if (it != kRepos.end()) return it->second;
+    return "y-lib-" + key.substr(4);
+}
+
+static bool validRepoName(const std::string& s) {
+    if (s.empty() || s[0] == '.' || s[0] == '-') return false;
+    for (unsigned char c : s) if (!isalnum(c) && c != '.' && c != '_' && c != '-') return false;
     return true;
 }
 
-bool cmakeBuild(const std::string& dir, const std::string& extraArgs = "") {
-    utils::info("Configuring CMake...");
-    if (!utils::execCommand("cmake -S " + q(dir) + " -B " + q(dir + "/build") + " -DCMAKE_BUILD_TYPE=Release" + extraArgs, false)) {
-        utils::error("CMake configuration failed.");
-        return false;
+// URL = base + (mapped) repo name. YENV_REPO_BASE overrides the base, YENV_REPO_MAP "a=b,c=d" renames repos.
+static std::string repoUrl(const std::string& repo) {
+    const char* b = getenv("YENV_REPO_BASE");
+    std::string base = (b && *b) ? b : "https://github.com/phdgamer0/";
+    if (base.back() != '/') base += '/';
+    if (base[0] == '-') throw std::runtime_error("Invalid YENV_REPO_BASE");
+    std::string name = repo;
+    if (const char* m = getenv("YENV_REPO_MAP")) {
+        std::stringstream ss(m);
+        std::string item;
+        while (std::getline(ss, item, ',')) {
+            size_t eq = item.find('=');
+            if (eq == std::string::npos || !validRepoName(item.substr(0, eq)) || !validRepoName(item.substr(eq + 1))) {
+                if (!item.empty()) utils::warn("Ignoring bad YENV_REPO_MAP entry: " + item);
+                continue;
+            }
+            if (item.substr(0, eq) == repo) name = item.substr(eq + 1);
+        }
     }
+    return base + name;
+}
+
+static std::string srcDir(const std::string& key) {
+    return key == "ymm" ? G() + "/toolchain" : G() + "/src/" + repoOf(key);
+}
+
+// ---------------------------------------------------------------- state file
+// ~/.yenv/state.json: {"version":1,"components":{"<key>":{"branch":"","commit":"<sha>", ...}}}
+// keys: ymm, kit, lsp, editors, yenv, lib:<name>. branch "" = remote default branch.
+static std::string statePath() { return G() + "/state.json"; }
+
+static json loadState() {
+    json s;
+    try { std::ifstream f(statePath()); if (f) s = json::parse(f); } catch (...) { s = json(); }
+    if (!s.is_object() || !s.contains("components") || !s["components"].is_object())
+        s = json{{"version", 1}, {"components", json::object()}};
+    return s;
+}
+
+static bool saveState(const json& s) {
+    utils::createDir(G());
+    std::string tmp = statePath() + ".new";
+    { std::ofstream f(tmp); f << s.dump(2) << "\n"; if (!f) return false; }
+    std::error_code ec;
+    fs::rename(tmp, statePath(), ec);
+    return !ec;
+}
+
+static std::string legacyCommit(const std::string& key) {
+    std::ifstream f(G() + "/" + key + "_commit.txt");
+    std::string h;
+    f >> h;
+    return h;
+}
+
+// Installed? Also recognises installs made before state.json existed (ymm, yenv).
+static bool installedInfo(const std::string& key, std::string& branch, std::string& commit) {
+    json s = loadState();
+    branch.clear(); commit.clear();
+    if (s["components"].contains(key)) {
+        const json& c = s["components"][key];
+        if (c.contains("branch") && c["branch"].is_string()) branch = c["branch"].get<std::string>();
+        if (c.contains("commit") && c["commit"].is_string()) commit = c["commit"].get<std::string>();
+        if (!branch.empty() && !utils::isValidRef(branch)) branch.clear(); // never trust the file blindly
+        return true;
+    }
+    if (key == "yenv" || key == "ymm") {
+        commit = legacyCommit(key);
+        return key == "yenv" || !commit.empty();
+    }
+    return false;
+}
+
+static void record(const std::string& key, const std::string& branch, const std::string& commit, const json& extra = json::object()) {
+    json s = loadState();
+    json c = extra.is_object() ? extra : json::object();
+    c["branch"] = branch;
+    c["commit"] = commit;
+    s["components"][key] = c;
+    if (!saveState(s)) utils::warn("Could not write " + statePath());
+}
+
+static std::vector<std::string> installedKeys() {
+    json s = loadState();
+    std::vector<std::string> libs, out;
+    for (auto& [k, v] : s["components"].items()) if (isLib(k)) libs.push_back(k);
+    std::sort(libs.begin(), libs.end());
+    // order matters for update: kit and ymm first, so libraries build against new headers
+    for (const char* k : {"kit", "ymm"}) if (s["components"].contains(k)) out.push_back(k);
+    std::string b, c;
+    if (!s["components"].contains("ymm") && installedInfo("ymm", b, c)) out.push_back("ymm");
+    out.insert(out.end(), libs.begin(), libs.end());
+    for (const char* k : {"lsp", "editors"}) if (s["components"].contains(k)) out.push_back(k);
+    out.push_back("yenv");
+    return out;
+}
+
+// Explicit ref wins, then the stored branch, then "" (remote default).
+static std::string resolveRef(const std::string& key, const std::string& ref) {
+    if (!ref.empty()) return ref;
+    std::string b, c;
+    installedInfo(key, b, c);
+    return b;
+}
+
+// ---------------------------------------------------------------- git and cmake
+static std::string headHash(const std::string& dir) {
+    std::string out;
+    return utils::captureArgs({"git", "-C", dir, "rev-parse", "HEAD"}, out) ? out : "";
+}
+
+// Remote head of a branch or tag (empty ref = default branch). Empty string if unreachable.
+static std::string remoteHead(const std::string& url, const std::string& ref) {
+    std::string out;
+    Argv a = {"git", "ls-remote", "--", url};
+    if (ref.empty()) a.push_back("HEAD");
+    else for (std::string p : {"refs/heads/" + ref, "refs/tags/" + ref, "refs/tags/" + ref + "^{}"}) a.push_back(p);
+    if (!utils::captureArgs(a, out)) return "";
+    std::stringstream ss(out);
+    std::string line, head, tag, peeled;
+    while (std::getline(ss, line)) {
+        size_t sp = line.find_first_of(" \t");
+        if (sp == std::string::npos) continue;
+        std::string h = line.substr(0, sp), name = line.substr(line.find_first_not_of(" \t", sp));
+        if (name.size() > 3 && name.compare(name.size() - 3, 3, "^{}") == 0) peeled = h;
+        else if (name.rfind("refs/tags/", 0) == 0) tag = h;
+        else head = h;
+    }
+    return !head.empty() ? head : (!peeled.empty() ? peeled : tag);
+}
+
+// Clone if absent, then fetch ref (branch, tag or default) and check it out detached.
+// A branch is followed by fetching it again, so there is no merge and no local branch to clash with.
+static bool syncRepo(const std::string& dir, const std::string& url, const std::string& ref) {
+    if (!utils::isValidRef(ref.empty() ? "HEAD" : ref)) { utils::error("Invalid git ref: " + ref); return false; }
+    std::error_code ec;
+    if (!fs::exists(dir, ec)) {
+        utils::createDir(fs::path(dir).parent_path().string());
+        if (!utils::execArgs({"git", "clone", "--no-checkout", "--quiet", "--", url, dir})) {
+            utils::error("Failed to clone " + url);
+            fs::remove_all(dir, ec);
+            return false;
+        }
+    } else if (!fs::exists(dir + "/.git", ec)) {
+        utils::error(dir + " exists but is not a git clone.");
+        return false;
+    } else {
+        utils::execArgs({"git", "-C", dir, "remote", "set-url", "origin", url});
+    }
+    bool ok = utils::execArgs({"git", "-C", dir, "fetch", "--quiet", "--tags", "--force", "origin", ref.empty() ? "HEAD" : ref}) &&
+              utils::execArgs({"git", "-C", dir, "checkout", "--quiet", "--detach", "FETCH_HEAD"});
+    if (!ok) utils::error("Could not fetch " + (ref.empty() ? std::string("the default branch") : "'" + ref + "'") + " from " + url + ". Keeping the existing install.");
+    return ok;
+}
+
+// Puts a clone back on the commit it had before a failed install.
+struct Rollback {
+    std::string dir, old;
+    bool armed = true;
+    explicit Rollback(const std::string& d) : dir(d), old(headHash(d)) {}
+    ~Rollback() { if (armed && !old.empty()) utils::execArgs({"git", "-C", dir, "checkout", "--quiet", "--detach", old}); }
+};
+
+static bool cmakeBuild(const std::string& dir, const Argv& extra = {}) {
+    utils::info("Configuring CMake...");
+    Argv cfg = {"cmake", "-S", dir, "-B", dir + "/build", "-DCMAKE_BUILD_TYPE=Release"};
+    cfg.insert(cfg.end(), extra.begin(), extra.end());
+    if (!utils::execArgs(cfg)) { utils::error("CMake configuration failed."); return false; }
     utils::info("Compiling...");
     // bare --parallel means unlimited jobs with make, which runs CI runners out of memory
     unsigned jobs = std::max(1u, std::thread::hardware_concurrency());
-    if (!utils::execCommand("cmake --build " + q(dir + "/build") + " --config Release --parallel " + std::to_string(jobs), false)) {
+    if (const char* j = getenv("YENV_JOBS")) { int n = atoi(j); if (n >= 1 && n <= 256) jobs = n; }
+    if (!utils::execArgs({"cmake", "--build", dir + "/build", "--config", "Release", "--parallel", std::to_string(jobs)})) {
         utils::error("Compilation failed.");
         return false;
     }
     return true;
 }
 
-std::string headHash(const std::string& dir) {
-    return utils::execCommandWithOutput("git -C " + q(dir) + " rev-parse HEAD");
+// Copy each file next to its destination, then rename over it (a running binary is never overwritten in place).
+using FileList = std::vector<std::pair<fs::path, fs::path>>;
+static bool placeFiles(const FileList& files) {
+    for (const auto& [from, to] : files) {
+        std::error_code ec;
+        fs::create_directories(to.parent_path(), ec);
+        fs::path tmp = to; tmp += ".new";
+        fs::copy_file(from, tmp, fs::copy_options::overwrite_existing, ec);
+        if (!ec) fs::rename(tmp, to, ec);
+        if (ec) { utils::error("Cannot install " + to.string() + ": " + ec.message()); return false; }
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------- ymm
+static bool findYmmBuild(const std::string& tc, FileList& out) {
+    fs::path exe = tc + "/build/release/" + exeName("ymm");
+    if (!fs::exists(exe)) exe = tc + "/build/" + exeName("ymm"); // fallback
+    if (!fs::exists(exe)) { utils::error("Could not find compiled ymm binary."); return false; }
+    fs::path bin = G() + "/bin";
+    out.push_back({exe, bin / exeName("ymm")});
+    // ymm loads libylang_core from its own directory; ship it alongside
+    for (const auto& e : fs::directory_iterator(exe.parent_path())) {
+        std::string f = e.path().filename().string();
+        if (f.rfind("libylang_core", 0) == 0 || f.rfind("ylang_core", 0) == 0) out.push_back({e.path(), bin / f});
+    }
+    return true;
+}
+
+// Builds library <name> against the installed toolchain headers and the kit. fetch=false rebuilds the current checkout.
+static bool installKit(const std::string& ref);
+static bool buildLib(const std::string& name, const std::string& ref, bool fetch, FileList& out, std::string& commit) {
+    std::string tc = G() + "/toolchain", dir = srcDir("lib:" + name);
+    if (!fs::exists(tc + "/include/ylang/vm.hpp")) {
+        utils::error("Ymm toolchain not found. Run 'yenv install ymm' first.");
+        return false;
+    }
+    std::string b, c;
+    if (!installedInfo("kit", b, c) || !fs::exists(srcDir("kit"))) {
+        utils::info("Library kit missing, installing it first.");
+        if (!installKit("")) return false;
+    }
+    if (fetch && !syncRepo(dir, repoUrl(repoOf("lib:" + name)), ref)) return false;
+    if (!fs::exists(dir + "/CMakeLists.txt")) { utils::error("No library sources in " + dir); return false; }
+    if (!cmakeBuild(dir, {"-DYLANG_DIR=" + tc, "-DYLIB_KIT_DIR=" + srcDir("kit")})) return false;
+    commit = headHash(dir);
+
+    // install whatever module the repo builds (repo name and module name can differ, e.g. y-lib-httplib -> liby-http)
+#ifdef _WIN32
+    const std::string prefix = "y-", altPrefix = "liby-", suffix = ".dll";
+#elif defined(__APPLE__)
+    const std::string prefix = "liby-", altPrefix = "liby-", suffix = ".dylib";
+#else
+    const std::string prefix = "liby-", altPrefix = "liby-", suffix = ".so";
+#endif
+    fs::path outLib = G() + "/lib";
+    int found = 0;
+    for (const std::string& d : {dir + "/build", dir + "/build/Release"}) {
+        std::error_code ec;
+        if (!fs::is_directory(d, ec)) continue;
+        for (const auto& entry : fs::directory_iterator(d, ec)) {
+            std::string fname = entry.path().filename().string();
+            const std::string* p = fname.rfind(prefix, 0) == 0 ? &prefix : (fname.rfind(altPrefix, 0) == 0 ? &altPrefix : nullptr);
+            if (!p || fname.size() <= p->size() + suffix.size() || fname.compare(fname.size() - suffix.size(), suffix.size(), suffix) != 0) continue;
+            std::string module = fname.substr(p->size(), fname.size() - p->size() - suffix.size());
+            std::transform(module.begin(), module.end(), module.begin(), [](unsigned char ch) { return std::tolower(ch); });
+            out.push_back({entry.path(), outLib / (prefix + module + suffix)});
+            found++;
+        }
+    }
+    if (!found) { utils::error("Could not find compiled shared library for " + name); return false; }
+    std::error_code ec;
+    if (fs::is_directory(dir + "/docs", ec))
+        for (const auto& e : fs::directory_iterator(dir + "/docs", ec))
+            if (e.path().extension() == ".json") out.push_back({e.path(), outLib / e.path().filename()});
+    return true;
+}
+
+static void installDocs(const std::string& tc) {
+    try {
+        std::string docsSrc = tc + "/docs";
+        if (fs::exists(docsSrc)) {
+            fs::path manDest = fs::path(G()).parent_path() / "Documents" / "y_lang_docs";
+            fs::create_directories(manDest);
+            for (const auto& entry : fs::directory_iterator(docsSrc))
+                fs::copy(entry.path(), manDest / entry.path().filename(), fs::copy_options::recursive | fs::copy_options::overwrite_existing);
+        }
+    } catch (const fs::filesystem_error& e) {
+        utils::warn(std::string("Could not install docs: ") + e.what());
+    }
+}
+
+// Everything is built first (language, then every installed library against its headers);
+// installed files are replaced only when all builds succeeded.
+bool installYmm(const std::string& refIn) {
+    std::string ref = resolveRef("ymm", refIn), tc = G() + "/toolchain";
+    utils::header("Installing Ymm" + (ref.empty() ? std::string(" (default branch)") : " from '" + ref + "'") + "...");
+    if (!utils::createDir(G() + "/bin")) { utils::error("Cannot create " + G()); return false; }
+
+    Rollback rb(tc);
+    if (!syncRepo(tc, repoUrl(repoOf("ymm")), ref)) return false;
+    if (!cmakeBuild(tc)) { utils::error("Build failed; the installed ymm and libraries are unchanged."); return false; }
+
+    FileList files;
+    if (!findYmmBuild(tc, files)) return false;
+
+    json s = loadState();
+    for (auto& [k, v] : s["components"].items()) {
+        if (!isLib(k)) continue;
+        std::string name = k.substr(4), commit;
+        utils::info("Rebuilding library " + name + " against the new headers...");
+        if (!buildLib(name, "", false, files, commit)) {
+            utils::error("Library " + name + " does not build against this ymm; nothing was changed.");
+            return false;
+        }
+    }
+
+    utils::info("Setting up binaries and environment...");
+    if (!placeFiles(files)) return false;
+    installDocs(tc);
+    rb.armed = false;
+    record("ymm", ref, headHash(tc));
+
+    utils::success("Ymm installed successfully!");
+    utils::info("Make sure to add " + G() + "/bin to your PATH environment variable.");
+#ifdef _WIN32
+    std::cout << utils::YELLOW << "[Environment]::SetEnvironmentVariable(\"Path\", $env:Path + \";" << G() << "/bin\", \"User\")  # PowerShell\n" << utils::RESET;
+#else
+    std::cout << utils::YELLOW << "export PATH=\"$HOME/.yenv/bin:$PATH\"\n" << utils::RESET;
+#endif
+    return true;
+}
+
+bool installLibrary(const std::string& name, const std::string& refIn) {
+    std::string key = "lib:" + name, ref = resolveRef(key, refIn);
+    utils::header("Installing external library: " + name + (ref.empty() ? "" : "@" + ref) + "...");
+    Rollback rb(srcDir(key));
+    FileList files;
+    std::string commit;
+    if (!buildLib(name, ref, true, files, commit)) return false;
+    if (!placeFiles(files)) return false;
+    rb.armed = false;
+    record(key, ref, commit);
+    for (const auto& f : files) if (f.second.extension() != ".json") utils::success("Installed module " + f.second.filename().string());
+    return true;
+}
+
+static bool installKit(const std::string& refIn) {
+    std::string ref = resolveRef("kit", refIn);
+    utils::header("Installing library kit...");
+    Rollback rb(srcDir("kit"));
+    if (!syncRepo(srcDir("kit"), repoUrl(repoOf("kit")), ref)) return false;
+    rb.armed = false;
+    record("kit", ref, headHash(srcDir("kit")));
+    utils::success("Library kit ready (headers only, nothing to build).");
+    return true;
+}
+
+// ---------------------------------------------------------------- lsp
+bool installLsp(const std::string& refIn) {
+    std::string ref = resolveRef("lsp", refIn), dir = srcDir("lsp");
+    utils::header("Installing the language server...");
+    Rollback rb(dir);
+    if (!syncRepo(dir, repoUrl(repoOf("lsp")), ref)) return false;
+    if (!cmakeBuild(dir)) return false;
+    fs::path exe = dir + "/build/" + exeName("ymm-lsp");
+    if (!fs::exists(exe)) exe = dir + "/build/Release/" + exeName("ymm-lsp");
+    if (!fs::exists(exe)) { utils::error("Could not find compiled ymm-lsp."); return false; }
+    // shortcut: only the binary is installed; add data files here if the server grows any
+    if (!placeFiles({{exe, fs::path(G()) / "bin" / exeName("ymm-lsp")}})) return false;
+    rb.armed = false;
+    record("lsp", ref, headHash(dir));
+    utils::success("Installed " + G() + "/bin/" + exeName("ymm-lsp"));
+    return true;
+}
+
+// ---------------------------------------------------------------- editors
+static bool onPath(const std::string& prog) {
+    const char* p = getenv("PATH");
+    if (!p) return false;
+    std::stringstream ss(p);
+    std::string d;
+#ifdef _WIN32
+    const char sep = ';';
+#else
+    const char sep = ':';
+#endif
+    while (std::getline(ss, d, sep)) {
+        std::error_code ec;
+        if (!d.empty() && fs::is_regular_file(fs::path(d) / exeName(prog), ec)) return true;
+    }
+    return false;
+}
+
+static std::string editorVersion(const fs::path& repo) {
+    std::string v;
+    { std::ifstream f(repo / "VERSION"); f >> v; }
+    if (v.empty()) {
+        try { std::ifstream f(repo / "package.json"); v = json::parse(f).at("version").get<std::string>(); } catch (...) {}
+    }
+    for (unsigned char c : v) if (!isalnum(c) && c != '.' && c != '_' && c != '-' && c != '+') return "";
+    return v;
+}
+
+// Copies src to dst through a temporary sibling so a failed copy leaves dst alone.
+static bool replaceTree(const fs::path& src, const fs::path& dst, const std::set<std::string>& skipTop = {}) {
+    std::error_code ec;
+    fs::path tmp = dst; tmp += ".yenv-new";
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+    for (const auto& e : fs::directory_iterator(src, ec)) {
+        if (skipTop.count(e.path().filename().string())) continue;
+        fs::copy(e.path(), tmp / e.path().filename(), fs::copy_options::recursive | fs::copy_options::copy_symlinks, ec);
+        if (ec) break;
+    }
+    if (!ec) { fs::remove_all(dst, ec); ec.clear(); fs::create_directories(dst.parent_path(), ec); fs::rename(tmp, dst, ec); }
+    if (ec) { utils::error("Cannot install into " + dst.string() + ": " + ec.message()); fs::remove_all(tmp, ec); return false; }
+    return true;
+}
+
+static bool installEditor(const fs::path& repo, const std::string& target) {
+    fs::path home = homeDir();
+    std::error_code ec;
+    if (target == "vscode") {
+        std::string version = editorVersion(repo);
+        if (version.empty()) { utils::error("No usable VERSION (or package.json version) in the editors repo."); return false; }
+        std::string vsix;
+        for (const char* d : {"", "build", "dist", "out"})
+            for (const auto& e : fs::directory_iterator(repo / d, ec))
+                if (vsix.empty() && e.path().extension() == ".vsix") vsix = e.path().string();
+        if (!vsix.empty() && onPath("code")) {
+            utils::info("Installing " + vsix + " with the code command...");
+            return utils::execArgs({"code", "--install-extension", vsix, "--force"});
+        }
+        fs::path ext = home / ".vscode/extensions";
+        for (const auto& e : fs::directory_iterator(ext, ec)) { // drop older copies of this extension
+            std::string n = e.path().filename().string();
+            if (n.rfind("yazdan.y-minus-minus-", 0) == 0) fs::remove_all(e.path(), ec);
+        }
+        fs::path dst = ext / ("yazdan.y-minus-minus-" + version);
+        if (!replaceTree(repo, dst, {".git", ".github", ".vscode", "examples", "nvim", "emacs", ".gitignore"})) return false;
+        utils::success("VS Code extension copied to " + dst.string() + " (restart VS Code).");
+        return true;
+    }
+    if (target == "nvim") {
+        if (!fs::is_directory(repo / "nvim")) { utils::error("The editors repo has no nvim/ folder (yet)."); return false; }
+        const char* x = getenv("XDG_DATA_HOME");
+        fs::path data = (x && *x) ? fs::path(x) : home / ".local/share";
+        fs::path dst = data / "nvim/site/pack/ymm/start/ymm";
+        if (!replaceTree(repo / "nvim", dst)) return false;
+        utils::success("Neovim plugin installed to " + dst.string());
+        return true;
+    }
+    if (target == "emacs") {
+        if (!fs::is_directory(repo / "emacs")) { utils::error("The editors repo has no emacs/ folder (yet)."); return false; }
+        fs::path dst = home / ".emacs.d/ymm";
+        if (!replaceTree(repo / "emacs", dst)) return false;
+        std::string feature = "ymm-mode";
+        for (const auto& e : fs::directory_iterator(dst, ec))
+            if (e.path().extension() == ".el" && e.path().stem().string().size() > 5 && e.path().stem().string().find("-mode") != std::string::npos) feature = e.path().stem().string();
+        utils::success("Emacs mode copied to " + dst.string() + ". Add these two lines to your init.el:");
+        std::cout << utils::YELLOW << "(add-to-list 'load-path \"~/.emacs.d/ymm\")\n(require '" << feature << ")\n" << utils::RESET;
+        return true;
+    }
+    utils::error("Unknown editor: " + target + " (vscode, nvim, emacs)");
+    return false;
+}
+
+bool installEditors(const std::string& refIn, std::vector<std::string> targets) {
+    std::string ref = resolveRef("editors", refIn), dir = srcDir("editors");
+    utils::header("Installing editor support...");
+    if (targets.empty()) {
+        std::error_code ec;
+        if (onPath("code") || fs::exists(fs::path(homeDir()) / ".vscode", ec)) targets.push_back("vscode");
+        if (onPath("nvim")) targets.push_back("nvim");
+        if (onPath("emacs")) targets.push_back("emacs");
+        if (targets.empty()) { utils::error("No editor detected. Name one: yenv install editors vscode|nvim|emacs"); return false; }
+    }
+    Rollback rb(dir);
+    if (!syncRepo(dir, repoUrl(repoOf("editors")), ref)) return false;
+    bool ok = true;
+    for (const auto& t : targets) if (!installEditor(dir, t)) ok = false;
+    if (!ok) return false;
+    rb.armed = false;
+    // remember the union of targets so update refreshes all of them
+    json all = json::array();
+    std::set<std::string> seen(targets.begin(), targets.end());
+    json s = loadState();
+    if (s["components"].contains("editors") && s["components"]["editors"].contains("targets"))
+        for (auto& t : s["components"]["editors"]["targets"]) if (t.is_string()) seen.insert(t.get<std::string>());
+    for (const auto& t : seen) all.push_back(t);
+    record("editors", ref, headHash(dir), json{{"targets", all}});
+    return true;
+}
+
+// ---------------------------------------------------------------- yenv itself
+bool installYenv() {
+    std::string ref = resolveRef("yenv", ""), dir = srcDir("yenv");
+    utils::header("Updating Yenv...");
+    Rollback rb(dir);
+    if (!syncRepo(dir, repoUrl(repoOf("yenv")), ref) || !cmakeBuild(dir)) return false;
+    std::string built;
+    for (const char* c : {"/build/yenv", "/build/yenv.exe", "/build/Release/yenv.exe"})
+        if (fs::exists(dir + c)) { built = dir + c; break; }
+    if (built.empty()) { utils::error("Could not find built yenv binary."); return false; }
+    fs::path dest = fs::path(G()) / "bin" / exeName("yenv");
+    if (!placeFiles({{built, dest}})) return false;
+    rb.armed = false;
+    record("yenv", ref, headHash(dir));
+    utils::success("Yenv updated successfully! Installed to " + dest.string());
+    return true;
 }
 
 // Reads ymm.json from cwd. Prints an error and returns false on failure.
@@ -101,218 +573,11 @@ bool readProject(json& data, std::string& entry, std::string& name) {
     }
     if (data.contains("compiler_options") && data["compiler_options"].contains("include_paths"))
         utils::warn("ymm.json: compiler_options.include_paths is ignored (ymm has no include path option; imports look in ./, build/ and ~/.yenv/lib).");
-    if (entry.empty() || !utils::isSafeArg(entry)) {
-        utils::error("Unsafe or empty entry_point in ymm.json.");
+    if (entry.empty() || entry[0] == '-') {
+        utils::error("Empty or option-like entry_point in ymm.json.");
         return false;
     }
     return true;
-}
-
-// Quoted, validated extra args. Returns false if any arg is unsafe.
-bool appendArgs(std::string& cmd, const std::vector<std::string>& args, size_t from) {
-    for (size_t i = from; i < args.size(); ++i) {
-        if (!utils::isSafeArg(args[i])) {
-            utils::error("Unsafe argument rejected: " + args[i]);
-            return false;
-        }
-        cmd += " " + q(args[i]);
-    }
-    return true;
-}
-
-std::string getCachedHash(const std::string& name) {
-    std::string path = utils::getGlobalDir() + "/" + name + "_commit.txt";
-    if (!fs::exists(path)) return "";
-    std::ifstream f(path);
-    std::string hash;
-    f >> hash;
-    return hash;
-}
-
-void setCachedHash(const std::string& name, const std::string& hash) {
-    utils::createDir(utils::getGlobalDir());
-    std::string path = utils::getGlobalDir() + "/" + name + "_commit.txt";
-    std::ofstream f(path);
-    f << hash;
-}
-
-void printHelp() {
-    std::cout << utils::BOLD << utils::CYAN << "Yenv - Ymm Package & Language Manager\n" << utils::RESET;
-    std::cout << "Usage: yenv <command> [options]\n\n";
-    std::cout << "Commands:\n";
-    std::cout << "  install ymm      Globally installs the Ymm compiler toolchain.\n";
-    std::cout << "  install <lib>[@ref]  Installs a library (optionally a git tag/branch).\n";
-    std::cout << "  install          Inside a project: installs ymm.json dependencies.\n";
-    std::cout << "  init <name>      Initializes a new Ymm project.\n";
-    std::cout << "  build [mode]     Builds the project (modes: dev, release).\n";
-    std::cout << "  run [mode]       Runs the project (modes: default, dev, release).\n";
-    std::cout << "  update           Updates Yenv and the Ymm toolchain.\n";
-    std::cout << "  help             Shows this help message.\n";
-}
-
-bool installToolchain(const std::string& ref) {
-    std::string globalDir = utils::getGlobalDir();
-    std::string toolchainDir = globalDir + "/toolchain";
-
-    utils::header("Installing Ymm globally...");
-    if (!utils::createDir(globalDir)) { utils::error("Cannot create " + globalDir); return false; }
-
-    if (!syncRepo(toolchainDir, "https://github.com/phdgamer0/y---lang.git", ref)) return false;
-    if (!cmakeBuild(toolchainDir)) return false;
-
-    utils::info("Setting up binaries and environment...");
-    std::string binDir = globalDir + "/bin";
-    utils::createDir(binDir);
-
-    std::string exePath = toolchainDir + "/build/release/" + exeName("ymm");
-    if (!fs::exists(exePath)) exePath = toolchainDir + "/build/" + exeName("ymm"); // fallback
-    if (!fs::exists(exePath)) {
-        utils::error("Could not find compiled ymm binary.");
-        return false;
-    }
-    fs::copy_file(exePath, binDir + "/" + exeName("ymm"), fs::copy_options::overwrite_existing);
-    // ymm loads libylang_core from its own directory; ship it alongside
-    for (const auto& entry : fs::directory_iterator(fs::path(exePath).parent_path())) {
-        std::string fname = entry.path().filename().string();
-        if (fname.rfind("libylang_core", 0) == 0 || fname.rfind("ylang_core", 0) == 0)
-            fs::copy_file(entry.path(), binDir + "/" + fname, fs::copy_options::overwrite_existing);
-    }
-
-    // Install docs if available (best effort)
-    try {
-        std::string docsSrc = toolchainDir + "/docs";
-        if (fs::exists(docsSrc)) {
-            fs::path manDest = fs::path(globalDir).parent_path() / "Documents" / "y_lang_docs";
-            fs::create_directories(manDest);
-            for (const auto& entry : fs::directory_iterator(docsSrc)) {
-                fs::copy(entry.path(), manDest / entry.path().filename(), fs::copy_options::recursive | fs::copy_options::overwrite_existing);
-            }
-        }
-    } catch (const fs::filesystem_error& e) {
-        utils::warn(std::string("Could not install docs: ") + e.what());
-    }
-
-    utils::success("Ymm installed successfully!");
-    utils::info("Make sure to add " + binDir + " to your PATH environment variable.");
-#ifdef _WIN32
-    std::cout << utils::YELLOW << "[Environment]::SetEnvironmentVariable(\"Path\", $env:Path + \";" << binDir << "\", \"User\")  # PowerShell\n" << utils::RESET;
-#else
-    std::cout << utils::YELLOW << "export PATH=\"$HOME/.yenv/bin:$PATH\"\n" << utils::RESET;
-#endif
-
-    std::string hash = headHash(toolchainDir);
-    if (!hash.empty()) setCachedHash("ymm", hash);
-    return true;
-}
-
-bool installLibrary(const std::string& libName, const std::string& ref) {
-    std::string globalDir = utils::getGlobalDir();
-    std::string libDir = globalDir + "/src/y-lib-" + libName;
-
-    utils::header("Installing external library: " + libName + (ref.empty() ? "" : "@" + ref) + "...");
-    if (!utils::createDir(globalDir + "/src")) { utils::error("Cannot create " + globalDir + "/src"); return false; }
-
-    // libraries compile against the ymm headers; point them at the installed toolchain
-    std::string tc = globalDir + "/toolchain";
-    if (!fs::exists(tc + "/include/ylang/vm.hpp")) {
-        utils::error("Ymm toolchain not found. Run 'yenv install ymm' first.");
-        return false;
-    }
-    std::string ylangDir = " -DYLANG_DIR=" + q(tc);
-
-    if (!syncRepo(libDir, "https://github.com/phdgamer0/y-lib-" + libName + ".git", ref)) return false;
-    if (!cmakeBuild(libDir, ylangDir)) return false;
-
-    utils::info("Installing shared library...");
-    std::string outLibDir = globalDir + "/lib";
-    utils::createDir(outLibDir);
-
-    // install whatever module the repo builds (repo name and module name can differ, e.g. y-lib-httplib -> liby-http)
-#ifdef _WIN32
-    const std::string prefix = "y-", altPrefix = "liby-", suffix = ".dll";
-#elif defined(__APPLE__)
-    const std::string prefix = "liby-", altPrefix = "liby-", suffix = ".dylib";
-#else
-    const std::string prefix = "liby-", altPrefix = "liby-", suffix = ".so";
-#endif
-    int installed = 0;
-    for (const std::string& dir : {libDir + "/build", libDir + "/build/Release"}) {
-        std::error_code ec;
-        if (!fs::is_directory(dir, ec)) continue;
-        for (const auto& entry : fs::directory_iterator(dir, ec)) {
-            std::string fname = entry.path().filename().string();
-            const std::string* p = fname.rfind(prefix, 0) == 0 ? &prefix : (fname.rfind(altPrefix, 0) == 0 ? &altPrefix : nullptr);
-            if (!p || fname.size() <= p->size() + suffix.size() || fname.compare(fname.size() - suffix.size(), suffix.size(), suffix) != 0) continue;
-            std::string module = fname.substr(p->size(), fname.size() - p->size() - suffix.size());
-            std::transform(module.begin(), module.end(), module.begin(), [](unsigned char ch) { return std::tolower(ch); });
-            fs::copy_file(entry.path(), outLibDir + "/" + prefix + module + suffix, fs::copy_options::overwrite_existing, ec);
-            if (ec) { utils::error("Cannot install " + fname + ": " + ec.message()); return false; }
-            utils::success("Installed module '" + module + "' from " + libName);
-            installed++;
-        }
-    }
-    if (installed > 0) return true;
-    utils::error("Could not find compiled shared library for " + libName);
-    return false;
-}
-
-// shortcut: no lockfile or checksums, refs are whatever git resolves at install time
-int handleInstall(const std::vector<std::string>& args) {
-    if (args.empty()) {
-        json data; std::string entry, name;
-        if (!fs::exists("ymm.json")) {
-            utils::error("Missing install target. Try 'yenv install ymm' or 'yenv install <libname>'.");
-            return 1;
-        }
-        if (!readProject(data, entry, name)) return 1;
-        int rc = 0;
-        if (data.contains("dependencies") && data["dependencies"].is_object()) {
-            for (auto& [dep, val] : data["dependencies"].items()) {
-                std::string ref = val.is_string() ? val.get<std::string>() : "";
-                if (ref == "*") ref.clear();
-                if (!utils::isValidName(dep) || (!ref.empty() && !utils::isValidRef(ref))) {
-                    utils::error("Invalid dependency in ymm.json: " + dep);
-                    rc = 1; continue;
-                }
-                if (!(dep == "ymm" ? installToolchain(ref) : installLibrary(dep, ref))) rc = 1;
-            }
-        }
-        return rc;
-    }
-
-    std::string target = args[0], libName = target, ref;
-    size_t at = target.find('@');
-    if (at != std::string::npos) {
-        libName = target.substr(0, at);
-        ref = target.substr(at + 1);
-    }
-    if (!utils::isValidName(libName)) {
-        utils::error("Invalid library name: " + libName + " (allowed: letters, digits, '_' and '-').");
-        return 1;
-    }
-    if (at != std::string::npos && !utils::isValidRef(ref)) {
-        utils::error("Invalid git ref: " + ref);
-        return 1;
-    }
-
-    if (libName == "ymm") return installToolchain(ref) ? 0 : 1;
-    if (!installLibrary(libName, ref)) return 1;
-
-    // Record in ymm.json when inside a project
-    if (fs::exists("ymm.json")) {
-        try {
-            json data;
-            { std::ifstream f("ymm.json"); data = json::parse(f); }
-            if (!data.contains("dependencies") || !data["dependencies"].is_object()) data["dependencies"] = json::object();
-            data["dependencies"][libName] = ref.empty() ? "*" : ref;
-            std::ofstream out("ymm.json");
-            out << data.dump(4) << "\n";
-            utils::info("Recorded " + libName + " in ymm.json dependencies.");
-        } catch (const json::exception& e) {
-            utils::warn(std::string("Could not update ymm.json: ") + e.what());
-        }
-    }
-    return 0;
 }
 
 int handleInit(const std::vector<std::string>& args) {
@@ -385,10 +650,12 @@ int handleBuild(const std::vector<std::string>& args_in) {
 
     utils::header("Building " + name + " in " + buildMode + " mode...");
 
-    std::string cmd = q(binPath) + (buildMode == "dev" ? " -c -h " : " -c ") + q(entry);
-    if (!appendArgs(cmd, args, argStart)) return 1;
+    utils::Argv cmd = {binPath, "-c"};
+    if (buildMode == "dev") cmd.push_back("-h");
+    cmd.push_back(entry);
+    cmd.insert(cmd.end(), args.begin() + argStart, args.end());
 
-    int res = utils::runCommand(cmd);
+    int res = utils::runArgs(cmd);
     if (res != 0) {
         utils::error("Build failed with code " + std::to_string(res));
         return res;
@@ -437,10 +704,10 @@ int handleRun(const std::vector<std::string>& args_in) {
 
     utils::header("Running " + targetFile);
 
-    std::string cmd = q(binPath) + " " + q(targetFile);
-    if (!appendArgs(cmd, args, argStart)) return 1;
+    utils::Argv cmd = {binPath, targetFile};
+    cmd.insert(cmd.end(), args.begin() + argStart, args.end());
 
-    int res = utils::runCommand(cmd);
+    int res = utils::runArgs(cmd);
     if (res != 0) {
         utils::error("Process exited with code " + std::to_string(res));
     } else {
@@ -449,70 +716,273 @@ int handleRun(const std::vector<std::string>& args_in) {
     return res;
 }
 
-int handleUpdate(const std::vector<std::string>& args) {
-    utils::header("Checking for updates...");
+// ---------------------------------------------------------------- command line
+static const char* kHelp[][2] = {
+{"install",
+"Usage: yenv install <target> [--branch <b>]\n"
+"\n"
+"Targets:\n"
+"  toolchain [--branch b]      ymm + kit + every library + lsp + editors (the branch applies to ymm)\n"
+"  ymm [--branch b]            the language; rebuilds every installed library when the code changes\n"
+"  kit                         headers the libraries need at build time (installed automatically)\n"
+"  lsp [--branch b]            the language server (ymm-lsp)\n"
+"  editors [vscode|nvim|emacs]...   editor support (alias: syntax-highlighter); without names,\n"
+"                              every editor found on this machine\n"
+"  <lib>[@ref]                 a library: raylib sdl3 audio tui httplib crypto json qrgen opennn, or any\n"
+"                              y-lib-<name> repo. --branch <b> is the same as @b.\n"
+"  (no target)                 inside a project: install the ymm.json dependencies\n"
+"\n"
+"The branch (or tag) is remembered per component in ~/.yenv/state.json; 'yenv update' follows it and\n"
+"'yenv install ymm' without --branch keeps it. Use --branch main to go back. A build is made first and\n"
+"installed files are replaced only when everything built, so a failed build changes nothing.\n"
+"Environment: YENV_REPO_BASE (default https://github.com/phdgamer0/), YENV_REPO_MAP (a=b,c=d renames\n"
+"repos, e.g. ymm-lsp=ymmLSP), YENV_JOBS (build parallelism)."},
+{"update",
+"Usage: yenv update [component...]\n"
+"\n"
+"Updates every installed component (ymm, kit, libraries, lsp, editors, yenv), or only the named ones,\n"
+"following each component's stored branch. Components already at the remote commit are skipped.\n"
+"If ymm changed, installed libraries are rebuilt against it; if the kit changed, libraries are rebuilt."},
+{"outdated",
+"Usage: yenv outdated   (alias: yenv check)\n"
+"\n"
+"For every installed component prints the installed commit and the remote head of its branch.\n"
+"Changes nothing."},
+{"list",
+"Usage: yenv list\n"
+"\n"
+"Prints installed components with their branch and commit."},
+{"init", "Usage: yenv init <name>\n\nCreates a new project folder with src/main.ymm and ymm.json."},
+{"build", "Usage: yenv build [dev|release] [path] [compiler args...]\n\nCompiles the project entry point into build/."},
+{"run", "Usage: yenv run [dev|release] [path] [program args...]\n\nRuns the project (default: from source)."},
+};
 
-    std::string ymmUrl = "https://github.com/phdgamer0/y---lang.git";
-    std::string yenvUrl = "https://github.com/phdgamer0/yenv.git";
+void printHelp() {
+    std::cout << utils::BOLD << utils::CYAN << "Yenv - Ymm Package & Language Manager\n" << utils::RESET;
+    std::cout << "Usage: yenv <command> [options]      (yenv <command> --help for details)\n\n";
+    std::cout << "Commands:\n";
+    std::cout << "  install toolchain [--branch b]   ymm + kit + all libraries + lsp + editors.\n";
+    std::cout << "  install ymm [--branch b]         The language (any branch, e.g. feature-transpiler, unified, main).\n";
+    std::cout << "  install lsp [--branch b]         The language server.\n";
+    std::cout << "  install editors [vscode|nvim|emacs]...   Editor support (alias syntax-highlighter).\n";
+    std::cout << "  install <lib>[@ref]              A library (raylib, sdl3, audio, tui, httplib, crypto, json, qrgen, opennn).\n";
+    std::cout << "  install                          Inside a project: installs ymm.json dependencies.\n";
+    std::cout << "  update [component...]            Updates everything installed (or the named ones), following stored branches.\n";
+    std::cout << "  outdated | check                 Shows installed vs remote commit per component; changes nothing.\n";
+    std::cout << "  list                             Installed components, branch and commit.\n";
+    std::cout << "  init <name>                      Initializes a new Ymm project.\n";
+    std::cout << "  build [mode]                     Builds the project (modes: dev, release).\n";
+    std::cout << "  run [mode]                       Runs the project (modes: default, dev, release).\n";
+    std::cout << "  help [command]                   Shows help.\n";
+}
 
-    std::string localYmmHash = getCachedHash("ymm");
-    std::string localYenvHash = getCachedHash("yenv");
+static bool wantsHelp(const std::string& cmd, const std::vector<std::string>& args) {
+    if (std::none_of(args.begin(), args.end(), [](const std::string& a) { return a == "--help" || a == "-h"; })) return false;
+    for (const auto& h : kHelp) if (cmd == h[0]) { std::cout << h[1] << "\n"; return true; }
+    return false;
+}
 
-    utils::info("Fetching remote commit hashes...");
-    std::string remoteYmmHash = getLatestCommitHash(ymmUrl);
-    std::string remoteYenvHash = getLatestCommitHash(yenvUrl);
+struct Opts { std::string branch; std::vector<std::string> pos; bool ok = true; };
 
-    bool failed = false, updated = false;
-    if (remoteYmmHash.empty()) {
-        utils::error("Could not fetch remote hash for Ymm.");
-        failed = true;
-    } else if (localYmmHash == remoteYmmHash) {
-        utils::success("Ymm is already at the latest version.");
-    } else {
-        utils::info("Ymm update available! Updating...");
-        if (installToolchain("")) updated = true; else failed = true;
+static Opts parseOpts(const std::vector<std::string>& args) {
+    Opts o;
+    for (size_t i = 0; i < args.size(); ++i) {
+        const std::string& a = args[i];
+        if (a == "--branch") {
+            if (i + 1 >= args.size()) { utils::error("--branch needs a value"); o.ok = false; return o; }
+            o.branch = args[++i];
+        } else if (a.rfind("--branch=", 0) == 0) {
+            o.branch = a.substr(9);
+            if (o.branch.empty()) { utils::error("--branch needs a value"); o.ok = false; return o; }
+        } else if (a.size() > 1 && a[0] == '-') {
+            utils::error("Unknown option: " + a); o.ok = false; return o;
+        } else o.pos.push_back(a);
     }
+    if (!o.branch.empty() && !utils::isValidRef(o.branch)) { utils::error("Invalid git ref: " + o.branch); o.ok = false; }
+    return o;
+}
 
-    if (remoteYenvHash.empty()) {
-        utils::error("Could not fetch remote hash for Yenv.");
-        failed = true;
-    } else if (localYenvHash == remoteYenvHash) {
-        utils::success("Yenv is already at the latest version.");
-    } else {
-        utils::info("Yenv update available! Updating...");
-        std::string globalDir = utils::getGlobalDir();
-        std::string tempDir = globalDir + "/temp_yenv";
-        std::error_code ec;
-        fs::remove_all(tempDir, ec);
-        bool ok = false;
-        if (syncRepo(tempDir, yenvUrl, "") && cmakeBuild(tempDir)) {
-            std::string built;
-            for (const char* c : {"/build/yenv", "/build/yenv.exe", "/build/Release/yenv.exe"}) {
-                if (fs::exists(tempDir + c)) { built = tempDir + c; break; }
-            }
-            if (built.empty()) {
-                utils::error("Could not find built yenv binary.");
-            } else {
-                utils::createDir(globalDir + "/bin");
-                std::string dest = globalDir + "/bin/" + exeName("yenv");
-                // copy then rename so a running binary is not overwritten in place
-                fs::copy_file(built, dest + ".new", fs::copy_options::overwrite_existing);
-                fs::rename(dest + ".new", dest);
-                setCachedHash("yenv", headHash(tempDir));
-                utils::success("Yenv updated successfully! Installed to " + dest);
-                ok = true;
+static bool isEditorsName(const std::string& s) { return s == "editors" || s == "syntax-highlighter"; }
+
+static bool installToolchainAll(const std::string& ref) {
+    std::vector<std::pair<std::string, bool>> res;
+    res.push_back({"ymm", installYmm(ref)});
+    res.push_back({"kit", installKit("")});
+    for (const auto& l : kLibs) res.push_back({l, installLibrary(l, "")});
+    res.push_back({"lsp", installLsp("")});
+    res.push_back({"editors", installEditors("", {})});
+    bool all = true;
+    utils::header("Toolchain summary");
+    for (const auto& [n, ok] : res) {
+        std::cout << "  " << (ok ? "ok      " : "FAILED  ") << n << "\n";
+        all = all && ok;
+    }
+    return all;
+}
+
+// shortcut: no lockfile or checksums, refs are whatever git resolves at install time
+int handleInstall(const std::vector<std::string>& args) {
+    if (wantsHelp("install", args)) return 0;
+    Opts o = parseOpts(args);
+    if (!o.ok) return 1;
+
+    if (o.pos.empty()) {
+        json data; std::string entry, name;
+        if (!fs::exists("ymm.json")) {
+            utils::error("Missing install target. Try 'yenv install ymm' or 'yenv install <libname>'. See 'yenv install --help'.");
+            return 1;
+        }
+        if (!readProject(data, entry, name)) return 1;
+        int rc = 0;
+        if (data.contains("dependencies") && data["dependencies"].is_object()) {
+            for (auto& [dep, val] : data["dependencies"].items()) {
+                std::string ref = val.is_string() ? val.get<std::string>() : "";
+                if (ref == "*") ref.clear();
+                if (!utils::isValidName(dep) || (!ref.empty() && !utils::isValidRef(ref))) {
+                    utils::error("Invalid dependency in ymm.json: " + dep);
+                    rc = 1; continue;
+                }
+                if (!(dep == "ymm" ? installYmm(ref) : installLibrary(dep, ref))) rc = 1;
             }
         }
-        fs::remove_all(tempDir, ec);
-        if (ok) updated = true; else failed = true;
+        return rc;
     }
 
-    if (failed) {
-        utils::error("Update finished with errors.");
+    std::string target = o.pos[0], libName = target, ref = o.branch;
+    size_t at = target.find('@');
+    if (at != std::string::npos) {
+        libName = target.substr(0, at);
+        std::string r = target.substr(at + 1);
+        if (!utils::isValidRef(r)) { utils::error("Invalid git ref: " + r); return 1; }
+        if (!ref.empty() && ref != r) { utils::error("Two different refs given: " + ref + " and " + r); return 1; }
+        ref = r;
+    }
+    if (!utils::isValidName(libName)) {
+        utils::error("Invalid library name: " + libName + " (allowed: letters, digits, '_' and '-').");
         return 1;
     }
+    if (o.pos.size() > 1 && !isEditorsName(libName)) { utils::error("Too many arguments. See 'yenv install --help'."); return 1; }
+
+    if (libName == "toolchain") return installToolchainAll(ref) ? 0 : 1;
+    if (libName == "ymm") return installYmm(ref) ? 0 : 1;
+    if (libName == "kit") return installKit(ref) ? 0 : 1;
+    if (libName == "lsp") return installLsp(ref) ? 0 : 1;
+    if (isEditorsName(libName)) {
+        std::vector<std::string> t(o.pos.begin() + 1, o.pos.end());
+        for (const auto& e : t) if (e != "vscode" && e != "nvim" && e != "emacs") { utils::error("Unknown editor: " + e + " (vscode, nvim, emacs)"); return 1; }
+        return installEditors(ref, t) ? 0 : 1;
+    }
+    if (!installLibrary(libName, ref)) return 1;
+
+    // Record in ymm.json when inside a project
+    if (fs::exists("ymm.json")) {
+        try {
+            json data;
+            { std::ifstream f("ymm.json"); data = json::parse(f); }
+            if (!data.contains("dependencies") || !data["dependencies"].is_object()) data["dependencies"] = json::object();
+            data["dependencies"][libName] = ref.empty() ? "*" : ref;
+            std::ofstream out("ymm.json");
+            out << data.dump(4) << "\n";
+            utils::info("Recorded " + libName + " in ymm.json dependencies.");
+        } catch (const json::exception& e) {
+            utils::warn(std::string("Could not update ymm.json: ") + e.what());
+        }
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------- update, outdated, list
+static std::string shortHash(const std::string& h) { return h.empty() ? "-" : h.substr(0, 10); }
+static std::string display(const std::string& key) { return isLib(key) ? key.substr(4) : key; }
+
+static bool reinstall(const std::string& key) {
+    std::string b, c;
+    installedInfo(key, b, c);
+    if (key == "ymm") return installYmm(b);
+    if (key == "kit") return installKit(b);
+    if (key == "lsp") return installLsp(b);
+    if (key == "yenv") return installYenv();
+    if (key == "editors") {
+        std::vector<std::string> t;
+        json s = loadState();
+        if (s["components"]["editors"].contains("targets"))
+            for (auto& x : s["components"]["editors"]["targets"]) if (x.is_string()) t.push_back(x.get<std::string>());
+        return installEditors(b, t);
+    }
+    return installLibrary(key.substr(4), b);
+}
+
+int handleUpdate(const std::vector<std::string>& args) {
+    if (wantsHelp("update", args)) return 0;
+    std::vector<std::string> want;
+    for (const auto& a : args) {
+        if (a[0] == '-') { utils::error("Unknown option: " + a); return 1; }
+        if (!utils::isValidName(a) && !isEditorsName(a)) { utils::error("Invalid component name: " + a); return 1; }
+        want.push_back(isEditorsName(a) ? "editors" : (a == "ymm" || a == "kit" || a == "lsp" || a == "yenv") ? a : "lib:" + a);
+    }
+    std::vector<std::string> keys = installedKeys(), todo;
+    for (const auto& w : want)
+        if (std::find(keys.begin(), keys.end(), w) == keys.end()) { utils::error("Not installed: " + display(w)); return 1; }
+    for (const auto& k : keys) if (want.empty() || std::find(want.begin(), want.end(), k) != want.end()) todo.push_back(k);
+
+    utils::header("Checking for updates...");
+    bool failed = false, updated = false, kitChanged = false, ymmChanged = false;
+    for (const auto& k : todo) {
+        std::string b, c;
+        installedInfo(k, b, c);
+        std::string remote = remoteHead(repoUrl(repoOf(k)), b);
+        // libraries were already rebuilt if ymm changed in this run; a new kit needs a rebuild too
+        bool force = isLib(k) && kitChanged && !ymmChanged;
+        if (remote.empty()) {
+            utils::error("Could not fetch remote commit for " + display(k) + ".");
+            failed = true;
+        } else if (remote == c && !force) {
+            utils::success(display(k) + " is up to date (" + shortHash(c) + ").");
+        } else {
+            utils::info(display(k) + ": " + shortHash(c) + " -> " + shortHash(remote));
+            if (reinstall(k)) {
+                updated = true;
+                if (k == "ymm") ymmChanged = true;
+                if (k == "kit") kitChanged = true;
+            } else failed = true;
+        }
+    }
+    if (failed) { utils::error("Update finished with errors."); return 1; }
     if (updated) utils::success("All updates completed successfully.");
     else utils::info("Everything is up to date!");
+    return 0;
+}
+
+int handleOutdated(const std::vector<std::string>& args) {
+    if (wantsHelp("outdated", args)) return 0;
+    std::printf("%-12s %-22s %-12s %-12s %s\n", "component", "branch", "installed", "remote", "status");
+    for (const auto& k : installedKeys()) {
+        std::string b, c;
+        installedInfo(k, b, c);
+        std::string remote = remoteHead(repoUrl(repoOf(k)), b);
+        const char* st = remote.empty() ? "unreachable" : (c.empty() ? "unknown" : (remote == c ? "up to date" : "OUTDATED"));
+        std::printf("%-12s %-22s %-12s %-12s %s\n", display(k).c_str(), b.empty() ? "(default)" : b.c_str(),
+                    shortHash(c).c_str(), shortHash(remote).c_str(), st);
+    }
+    return 0;
+}
+
+int handleList(const std::vector<std::string>& args) {
+    if (wantsHelp("list", args)) return 0;
+    json s = loadState();
+    std::printf("%-12s %-22s %-12s %s\n", "component", "branch", "commit", "details");
+    bool any = false;
+    for (const auto& k : installedKeys()) {
+        std::string b, c;
+        if (!installedInfo(k, b, c)) continue;
+        if (k == "yenv" && !s["components"].contains("yenv") && c.empty()) continue; // never recorded
+        std::string extra;
+        if (k == "editors" && s["components"][k].contains("targets"))
+            for (auto& t : s["components"][k]["targets"]) extra += (extra.empty() ? "" : ",") + t.get<std::string>();
+        std::printf("%-12s %-22s %-12s %s\n", display(k).c_str(), b.empty() ? "(default)" : b.c_str(), shortHash(c).c_str(), extra.c_str());
+        any = true;
+    }
+    if (!any) utils::info("Nothing installed yet. Try 'yenv install toolchain'.");
     return 0;
 }
 
@@ -534,7 +1004,13 @@ int run(int argc, char** argv) {
         if (command == "build") return handleBuild(args);
         if (command == "run") return handleRun(args);
         if (command == "update") return handleUpdate(args);
-        if (command == "help" || command == "--help") { printHelp(); return 0; }
+        if (command == "outdated" || command == "check") return handleOutdated(args);
+        if (command == "list") return handleList(args);
+        if (command == "help" || command == "--help" || command == "-h") {
+            if (!args.empty() && wantsHelp(args[0], {"--help"})) return 0;
+            printHelp();
+            return 0;
+        }
     } catch (const std::exception& e) {
         utils::error(std::string("Error: ") + e.what());
         return 1;

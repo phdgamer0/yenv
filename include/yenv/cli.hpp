@@ -13,6 +13,8 @@ namespace yenv {
         int handleBuild(const std::vector<std::string>& args);
         int handleRun(const std::vector<std::string>& args);
         int handleUpdate(const std::vector<std::string>& args);
+        int handleOutdated(const std::vector<std::string>& args);
+        int handleList(const std::vector<std::string>& args);
 
         // Main entry router
         int run(int argc, char** argv);

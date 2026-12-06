@@ -68,12 +68,27 @@ Yenv automatically routes outputs to the `build/` folder.
 
 **Pro Tip:** You don't have to be in the project folder to run it! You can run `yenv run release /path/to/project` from anywhere, and Yenv will internally lock the CWD to the project root, keeping all your file I/O operations perfectly intact.
 
-### 5. Keeping Everything Updated
+### 5. Toolchain, branches, libraries, editors
 ```bash
-yenv update
+yenv install toolchain [--branch b]   # ymm + kit + all libraries + lsp + editors
+yenv install ymm --branch feature-transpiler   # a non-stable language branch; --branch main goes back
+yenv install lsp                      # language server -> ~/.yenv/bin/ymm-lsp
+yenv install editors [vscode|nvim|emacs]...    # alias: syntax-highlighter; no names = every editor found
+yenv install json                     # a library (name@ref or --branch for a ref)
 ```
-Yenv will independently query GitHub for the latest commit hashes of both `y---lang` and `yenv`. 
-If a newer version exists, it will intelligently perform an incremental updateâ€”pulling the latest code without destroying your cached CMake `_deps` folder, compiling the delta, and swapping the binaries. If your hashes match, it will cleanly exit and let you know you're at the bleeding edge!
+The branch of each component is stored in `~/.yenv/state.json` and followed by `yenv update`. Switching the
+language branch rebuilds every installed library against the new headers. Everything is built first; installed
+files are replaced only when all builds succeeded, so a failed build leaves the old `ymm` and libraries alone.
+`yenv <command> --help` describes each command. Repositories come from one table in `src/cli.cpp`; set
+`YENV_REPO_BASE` (default `https://github.com/phdgamer0/`) and `YENV_REPO_MAP` (`ymm-lsp=ymmLSP,...`) to use other
+locations, `YENV_JOBS` to limit build parallelism.
+
+### 6. Keeping Everything Updated
+```bash
+yenv outdated        # installed vs remote commit per component, changes nothing (alias: check)
+yenv list            # installed components, branch, commit
+yenv update          # everything installed, or: yenv update ymm json
+```
 
 ---
 
@@ -82,8 +97,10 @@ If a newer version exists, it will intelligently perform an incremental updateâ€
 Yenv relies on a standard global directory located at `~/.yenv/`:
 - `~/.yenv/bin/`: Contains the global executables (`ymm`).
 - `~/.yenv/toolchain/`: The active, cloned git repository of the Ymm language, preserving your CMake `_deps` cache.
-- `~/.yenv/ymm_commit.txt`: The cached hash of your current Ymm installation.
-- `~/.yenv/yenv_commit.txt`: The cached hash of your current Yenv installation.
+- `~/.yenv/state.json`: `{"version":1,"components":{"<key>":{"branch":"","commit":"<sha>"}}}`. Keys: `ymm`, `kit`,
+  `lsp`, `editors` (also `"targets"`), `yenv`, `lib:<name>`. An empty branch means the remote default branch.
+- `~/.yenv/src/<repo>`: clones of libraries, kit, lsp, editors; `~/.yenv/lib`: library `.so` and `docs/*.json`.
+- `ymm_commit.txt` / `yenv_commit.txt` from older versions are still read when `state.json` has no entry.
 
 ---
 
