@@ -83,6 +83,32 @@ files are replaced only when all builds succeeded, so a failed build leaves the 
 `YENV_REPO_BASE` (default `https://github.com/phdgamer0/`) and `YENV_REPO_MAP` (`ymm-lsp=ymmLSP,...`) to use other
 locations, `YENV_JOBS` to limit build parallelism.
 
+### 5b. Project dependencies (automatic)
+Inside a project, `yenv run`, `yenv build` and `yenv install` (no arguments) first scan the project's `.ymm` files
+(the entry point and every other `.ymm` below the project folder, except `build/` and dot folders) for library imports:
+`import X`, `import a, b from X`, `import * from X`. Comments (`~ ...`, `` `...` ``) and strings do not count; `import "file.ymm"`,
+stdlib modules (Math, Os, Time, ...) and modules that are local `.ymm` files are ignored.
+
+| import | library |
+|---|---|
+| `Raylib` | raylib |
+| `SDL` | sdl3 |
+| `Audio` / `Tui` / `Json` / `Crypto` / `OpenNN` / `QRgen` / `Ncurses` | audio / tui / json / crypto / opennn / qrgen / ncurses |
+| `Http`, `Socket` | httplib |
+
+- A library that is imported but missing from `ymm.json` `dependencies` is added (a line says so); it is installed first
+  if needed.
+- A dependency listed in `ymm.json` but not installed in `~/.yenv` is installed before the command continues.
+- A dependency installed at another ref than `ymm.json` records: `run`/`build` only warn (a rebuild is slow and
+  `~/.yenv` is shared by every project) and point to `yenv install`, which reinstalls it at the recorded ref.
+  `"*"` means any ref and always matches.
+- The ref yenv writes is the latest release tag reachable from the installed branch head (default branch unless
+  `@branch` was given; `git describe --tags --abbrev=0`). An explicit tag is kept. A repo without tags gets the short commit
+  sha, and yenv says so. Note: installing without a ref still installs the branch head; the recorded tag is the
+  release it descends from, so installing again from `ymm.json` gives that tag. A recorded sha is fetched from the
+  repo's branches; `yenv update` cannot follow a sha or tag (it reports it as unreachable/unchanged).
+- `yenv install <lib>` inside a project records the ref the same way.
+
 ### 6. Keeping Everything Updated
 ```bash
 yenv outdated        # installed vs remote commit per component, changes nothing (alias: check)

@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <map>
 #include <set>
+#include <regex>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
@@ -215,6 +216,10 @@ static bool syncRepo(const std::string& dir, const std::string& url, const std::
     }
     bool ok = utils::execArgs({"git", "-C", dir, "fetch", "--quiet", "--tags", "--force", "origin", ref.empty() ? "HEAD" : ref}) &&
               utils::execArgs({"git", "-C", dir, "checkout", "--quiet", "--detach", "FETCH_HEAD"});
+    // a commit sha (what yenv records for a repo without tags): a short sha cannot be fetched, so fetch every branch
+    if (!ok && ref.size() >= 7 && ref.size() <= 40 && ref.find_first_not_of("0123456789abcdef") == std::string::npos)
+        ok = utils::execArgs({"git", "-C", dir, "fetch", "--quiet", "--tags", "--force", "origin", "+refs/heads/*:refs/remotes/origin/*"}) &&
+             utils::execArgs({"git", "-C", dir, "checkout", "--quiet", "--detach", ref});
     if (!ok) utils::error("Could not fetch " + (ref.empty() ? std::string("the default branch") : "'" + ref + "'") + " from " + url + ". Keeping the existing install.");
     return ok;
 }
@@ -580,6 +585,132 @@ bool readProject(json& data, std::string& entry, std::string& name) {
     return true;
 }
 
+// ---------------------------------------------------------------- project dependencies
+// Module name used in "import X" -> library name. Stdlib modules and local modules are not listed.
+static const std::map<std::string, std::string> kModuleLib = {
+    {"Raylib", "raylib"}, {"SDL", "sdl3"}, {"Audio", "audio"}, {"Tui", "tui"}, {"Json", "json"},
+    {"Crypto", "crypto"}, {"Http", "httplib"}, {"Socket", "httplib"}, {"OpenNN", "opennn"},
+    {"QRgen", "qrgen"}, {"Ncurses", "ncurses"},
+};
+
+// Source text without comments (~ line, ` block `) and with string contents blanked.
+static std::string stripSource(const std::string& t) {
+    std::string o;
+    for (size_t i = 0; i < t.size();) {
+        char c = t[i];
+        if (c == '~') { while (i < t.size() && t[i] != '\n') i++; }
+        else if (c == '`') { i++; while (i < t.size() && t[i] != '`') i++; i++; o += ' '; }
+        else if (c == '"' || c == '\'') {
+            o += c; i++;
+            while (i < t.size() && t[i] != c && t[i] != '\n') i += (t[i] == '\\' && i + 1 < t.size()) ? 2 : 1;
+            o += c; i++;
+        } else { o += c; i++; }
+    }
+    return o;
+}
+
+// Libraries imported by the project's .ymm files (entry point and every other .ymm below the cwd except build/).
+static std::set<std::string> scanImportedLibs() {
+    std::vector<fs::path> files;
+    std::set<std::string> localMods;
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(".", fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
+        std::string n = it->path().filename().string();
+        if (it->is_directory(ec) && (n == "build" || (n.size() > 1 && n[0] == '.'))) { it.disable_recursion_pending(); continue; }
+        if (it->is_regular_file(ec) && it->path().extension() == ".ymm") { files.push_back(it->path()); localMods.insert(it->path().stem().string()); }
+    }
+    static const std::regex re(R"((?:^|[^A-Za-z0-9_])import\s+(?:(?:\*|[A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s+from\s+)?([A-Za-z_]\w*))");
+    std::set<std::string> libs;
+    for (const auto& f : files) {
+        std::ifstream in(f);
+        std::stringstream ss; ss << in.rdbuf();
+        std::string src = stripSource(ss.str());
+        for (std::sregex_iterator it(src.begin(), src.end(), re), end; it != end; ++it) {
+            std::string mod = (*it)[1];
+            auto m = kModuleLib.find(mod);
+            if (m != kModuleLib.end() && !localMods.count(mod)) libs.insert(m->second);
+        }
+    }
+    return libs;
+}
+
+static bool libInstalled(const std::string& name) {
+    std::string b, c;
+    return installedInfo("lib:" + name, b, c) && !c.empty() && fs::exists(srcDir("lib:" + name));
+}
+
+// Ref to write into ymm.json for the library at <commit>: the ref itself if it is a tag, else the newest tag reachable
+// from the commit, else the short commit sha. 'how' tells which.
+static std::string releaseRef(const std::string& name, const std::string& ref, const std::string& commit, std::string& how) {
+    std::string dir = srcDir("lib:" + name), out;
+    if (!ref.empty() && utils::captureArgs({"git", "-C", dir, "rev-parse", "-q", "--verify", "refs/tags/" + ref}, out)) { how = "tag"; return ref; }
+    if (utils::captureArgs({"git", "-C", dir, "describe", "--tags", "--abbrev=0", commit}, out) && !out.empty() && utils::isValidRef(out)) { how = "latest tag"; return out; }
+    if (utils::captureArgs({"git", "-C", dir, "rev-parse", "--short=10", commit}, out) && !out.empty()) { how = "no tags in repo, commit sha"; return out; }
+    how = "unknown"; return "*";
+}
+
+// Does the installed library match the ref recorded in ymm.json?
+static bool refMatches(const std::string& name, const std::string& want) {
+    if (want.empty() || want == "*") return true;
+    std::string b, c, how;
+    installedInfo("lib:" + name, b, c);
+    if (b == want || (!c.empty() && c.rfind(want, 0) == 0)) return true;
+    return !c.empty() && releaseRef(name, "", c, how) == want;
+}
+
+static void writeProject(const json& data) {
+    std::ofstream out("ymm.json");
+    out << data.dump(4) << "\n";
+}
+
+// Project dependency step of run, build and install: adds imported libraries to ymm.json, installs missing ones.
+// reinstall=true (yenv install): also reinstalls libraries whose installed ref differs from ymm.json.
+// Otherwise a differing ref is only reported, because a rebuild is slow and ~/.yenv is shared by all projects.
+static bool ensureDeps(json& data, bool reinstall) {
+    if (!data.contains("dependencies") || !data["dependencies"].is_object()) data["dependencies"] = json::object();
+    json& deps = data["dependencies"];
+    bool changed = false, ok = true;
+
+    for (const auto& lib : scanImportedLibs()) {
+        if (deps.contains(lib)) continue;
+        utils::info("Project imports " + lib + ", adding it to ymm.json dependencies.");
+        std::string ref = "*";
+        if (!libInstalled(lib)) {
+            if (!installLibrary(lib, "")) { utils::warn("Install of " + lib + " failed; recorded as '*' so the next run retries."); ok = false; deps[lib] = "*"; changed = true; continue; }
+        }
+        std::string b, c, how;
+        installedInfo("lib:" + lib, b, c);
+        ref = releaseRef(lib, b, c, how);
+        utils::info("Recorded " + lib + "@" + ref + " (" + how + ").");
+        deps[lib] = ref;
+        changed = true;
+    }
+    if (changed) try { writeProject(data); } catch (...) { utils::warn("Could not update ymm.json."); }
+    if (!ok) return false;
+
+    for (auto& [dep, val] : deps.items()) {
+        std::string ref = val.is_string() ? val.get<std::string>() : "";
+        if (ref == "*") ref.clear();
+        if (!utils::isValidName(dep) || (!ref.empty() && !utils::isValidRef(ref))) { utils::error("Invalid dependency in ymm.json: " + dep); ok = false; continue; }
+        if (dep == "ymm") { if (reinstall && !installYmm(ref)) ok = false; continue; }
+        if (!libInstalled(dep)) {
+            utils::info("Dependency " + dep + (ref.empty() ? "" : "@" + ref) + " is not installed, installing it.");
+            if (!installLibrary(dep, ref)) ok = false;
+        } else if (!refMatches(dep, ref)) {
+            std::string b, c;
+            installedInfo("lib:" + dep, b, c);
+            std::string have = b.empty() ? (c.empty() ? std::string("unknown") : c.substr(0, 10)) : b;
+            if (reinstall) {
+                utils::info("Dependency " + dep + " is installed at " + have + " but ymm.json wants " + ref + ", reinstalling.");
+                if (!installLibrary(dep, ref)) ok = false;
+            } else {
+                utils::warn("Dependency " + dep + " is installed at " + have + " but ymm.json wants " + ref + ". Run 'yenv install' to switch.");
+            }
+        } else if (reinstall) utils::success("Dependency " + dep + " already installed" + (ref.empty() ? "" : " at " + ref) + ".");
+    }
+    return ok;
+}
+
 int handleInit(const std::vector<std::string>& args) {
     if (args.empty()) {
         utils::error("Missing project name. Try 'yenv init <project_name>'.");
@@ -638,6 +769,7 @@ int handleBuild(const std::vector<std::string>& args_in) {
 
     json data; std::string entry, name;
     if (!readProject(data, entry, name)) return 1;
+    if (!ensureDeps(data, false)) return 1;
 
     std::string binPath = ymmBinary();
 
@@ -678,6 +810,7 @@ int handleRun(const std::vector<std::string>& args_in) {
 
     json data; std::string entry, name;
     if (!readProject(data, entry, name)) return 1;
+    if (!ensureDeps(data, false)) return 1;
 
     std::string binPath = ymmBinary();
 
@@ -730,7 +863,10 @@ static const char* kHelp[][2] = {
 "                              every editor found on this machine\n"
 "  <lib>[@ref]                 a library: raylib sdl3 audio tui httplib crypto json qrgen opennn, or any\n"
 "                              y-lib-<name> repo. --branch <b> is the same as @b.\n"
-"  (no target)                 inside a project: install the ymm.json dependencies\n"
+"  (no target)                 inside a project: add imported libraries to ymm.json, install the dependencies\n"
+"                              and reinstall those whose installed ref differs from ymm.json\n"
+"\n"
+"In a project the recorded ref is the latest release tag on the branch (short commit sha if the repo has no tags).\n"
 "\n"
 "The branch (or tag) is remembered per component in ~/.yenv/state.json; 'yenv update' follows it and\n"
 "'yenv install ymm' without --branch keeps it. Use --branch main to go back. A build is made first and\n"
@@ -766,7 +902,7 @@ void printHelp() {
     std::cout << "  install lsp [--branch b]         The language server.\n";
     std::cout << "  install editors [vscode|nvim|emacs]...   Editor support (alias syntax-highlighter).\n";
     std::cout << "  install <lib>[@ref]              A library (raylib, sdl3, audio, tui, httplib, crypto, json, qrgen, opennn).\n";
-    std::cout << "  install                          Inside a project: installs ymm.json dependencies.\n";
+    std::cout << "  install                          Inside a project: syncs ymm.json with the imports, installs dependencies.\n";
     std::cout << "  update [component...]            Updates everything installed (or the named ones), following stored branches.\n";
     std::cout << "  outdated | check                 Shows installed vs remote commit per component; changes nothing.\n";
     std::cout << "  list                             Installed components, branch and commit.\n";
@@ -833,19 +969,7 @@ int handleInstall(const std::vector<std::string>& args) {
             return 1;
         }
         if (!readProject(data, entry, name)) return 1;
-        int rc = 0;
-        if (data.contains("dependencies") && data["dependencies"].is_object()) {
-            for (auto& [dep, val] : data["dependencies"].items()) {
-                std::string ref = val.is_string() ? val.get<std::string>() : "";
-                if (ref == "*") ref.clear();
-                if (!utils::isValidName(dep) || (!ref.empty() && !utils::isValidRef(ref))) {
-                    utils::error("Invalid dependency in ymm.json: " + dep);
-                    rc = 1; continue;
-                }
-                if (!(dep == "ymm" ? installYmm(ref) : installLibrary(dep, ref))) rc = 1;
-            }
-        }
-        return rc;
+        return ensureDeps(data, true) ? 0 : 1;
     }
 
     std::string target = o.pos[0], libName = target, ref = o.branch;
@@ -880,10 +1004,12 @@ int handleInstall(const std::vector<std::string>& args) {
             json data;
             { std::ifstream f("ymm.json"); data = json::parse(f); }
             if (!data.contains("dependencies") || !data["dependencies"].is_object()) data["dependencies"] = json::object();
-            data["dependencies"][libName] = ref.empty() ? "*" : ref;
-            std::ofstream out("ymm.json");
-            out << data.dump(4) << "\n";
-            utils::info("Recorded " + libName + " in ymm.json dependencies.");
+            std::string b, c, how;
+            installedInfo("lib:" + libName, b, c);
+            std::string rec = releaseRef(libName, ref, c, how);
+            data["dependencies"][libName] = rec;
+            writeProject(data);
+            utils::info("Recorded " + libName + "@" + rec + " in ymm.json dependencies (" + how + ").");
         } catch (const json::exception& e) {
             utils::warn(std::string("Could not update ymm.json: ") + e.what());
         }
