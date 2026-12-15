@@ -3,7 +3,16 @@
 #include <cstdlib>
 #include <cstdio>
 #include <filesystem>
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <cwctype>
+#else
 #include <sys/wait.h>
 #include <spawn.h>
 #include <fcntl.h>
@@ -37,32 +46,110 @@ void header(const std::string& msg) {
 
 // Processes run from an argument vector: no shell ever sees these strings.
 #ifdef _WIN32
-// shortcut: Windows path quotes each arg and rejects embedded quotes; untested, upgrade to CreateProcessW if needed
-static bool winLine(const Argv& a, std::string& line) {
-    for (const auto& x : a) {
-        if (x.find('"') != std::string::npos) return false;
-        line += (line.empty() ? "\"" : " \"") + x + "\"";
-    }
-    return true;
+static std::wstring widen(const std::string& s) {
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+    std::wstring w(n > 0 ? n - 1 : 0, L'\0');
+    if (n > 1) MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, &w[0], n);
+    return w;
 }
+
+// One argument quoted the way the MSVC runtime / CommandLineToArgvW split it back.
+static void quoteArg(const std::wstring& a, std::wstring& line, bool always) {
+    if (!line.empty()) line += L' ';
+    if (!always && !a.empty() && a.find_first_of(L" \t\n\v\"") == std::wstring::npos) { line += a; return; }
+    line += L'"';
+    for (auto it = a.begin();; ++it) {
+        size_t bs = 0;
+        while (it != a.end() && *it == L'\\') { ++it; ++bs; }
+        if (it == a.end()) { line.append(bs * 2, L'\\'); break; }
+        if (*it == L'"') { line.append(bs * 2 + 1, L'\\'); line += L'"'; }
+        else { line.append(bs, L'\\'); line += *it; }
+    }
+    line += L'"';
+}
+
+// The program file: a path as given, else searched on PATH as .exe, .com, .cmd, .bat.
+static std::wstring findProgram(const std::string& prog) {
+    std::wstring p = widen(prog);
+    wchar_t buf[MAX_PATH * 4];
+    bool hasExt = std::filesystem::path(p).has_extension();
+    for (const wchar_t* ext : {L"", L".exe", L".com", L".cmd", L".bat"}) {
+        if (hasExt != (*ext == 0)) continue;
+        if (SearchPathW(nullptr, p.c_str(), *ext ? ext : nullptr, MAX_PATH * 4, buf, nullptr)) return buf;
+    }
+    return L"";
+}
+
+// Starts a[0] with the rest as arguments. out: where stdout goes (nullptr = inherit); stderr then goes to NUL.
+static bool spawnWin(const Argv& a, HANDLE out, PROCESS_INFORMATION& pi) {
+    if (a.empty()) return false;
+    std::wstring app = findProgram(a[0]), line;
+    if (app.empty()) return false;
+    std::wstring ext = std::filesystem::path(app).extension().wstring();
+    for (auto& c : ext) c = (wchar_t)towlower(c);
+    if (ext == L".cmd" || ext == L".bat") {
+        // a batch file runs only through cmd.exe, which reads its own line: every part is quoted
+        // shortcut: cmd still expands %VAR% inside quotes; fine for the paths and flags yenv passes (code.cmd)
+        std::wstring inner;
+        quoteArg(app, inner, true);
+        for (size_t i = 1; i < a.size(); i++) quoteArg(widen(a[i]), inner, true);
+        wchar_t comspec[MAX_PATH];
+        DWORD n = GetEnvironmentVariableW(L"ComSpec", comspec, MAX_PATH);
+        app = (n > 0 && n < MAX_PATH) ? comspec : L"C:\\Windows\\System32\\cmd.exe";
+        line = L"cmd.exe /d /s /c \"" + inner + L"\"";
+    } else {
+        quoteArg(app, line, false);
+        for (size_t i = 1; i < a.size(); i++) quoteArg(widen(a[i]), line, false);
+    }
+    STARTUPINFOW si{};
+    si.cb = sizeof si;
+    HANDLE nul = INVALID_HANDLE_VALUE;
+    if (out) {
+        SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
+        nul = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+        si.hStdOutput = out;
+        si.hStdError = nul;
+    }
+    BOOL ok = CreateProcessW(app.c_str(), &line[0], nullptr, nullptr, out ? TRUE : FALSE, 0, nullptr, nullptr, &si, &pi);
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    return ok != 0;
+}
+
+static int waitWin(PROCESS_INFORMATION& pi) {
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 127;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return (int)code;
+}
+
 int runArgs(const Argv& a) {
     std::cout.flush(); std::cerr.flush();
-    std::string line;
-    if (a.empty() || !winLine(a, line)) return 127;
-    int r = system(("\"" + line + "\"").c_str());
-    return r == -1 ? 127 : r;
+    PROCESS_INFORMATION pi{};
+    if (!spawnWin(a, nullptr, pi)) return 127;
+    return waitWin(pi);
 }
+
 bool captureArgs(const Argv& a, std::string& out) {
     out.clear();
-    std::string line;
-    if (a.empty() || !winLine(a, line)) return false;
-    FILE* p = _popen(("\"" + line + " 2>NUL\"").c_str(), "r");
-    if (!p) return false;
+    std::cout.flush(); std::cerr.flush();
+    SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
+    HANDLE rd = nullptr, wr = nullptr;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) return false;
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0); // only the child's end is inherited
+    PROCESS_INFORMATION pi{};
+    bool started = spawnWin(a, wr, pi);
+    CloseHandle(wr);
+    if (!started) { CloseHandle(rd); return false; }
     char buf[4096];
-    while (fgets(buf, sizeof buf, p)) out += buf;
-    int rc = _pclose(p);
+    DWORD n = 0;
+    while (ReadFile(rd, buf, sizeof buf, &n, nullptr) && n > 0) out.append(buf, n);
+    CloseHandle(rd);
     while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
-    return rc == 0;
+    return waitWin(pi) == 0;
 }
 #else
 static int spawnArgs(const Argv& a, int outFd) {
@@ -137,6 +224,7 @@ bool createDir(const std::string& path) {
 }
 
 std::string getGlobalDir() {
+    if (const char* y = getenv("YENV_HOME")) if (*y) return y; // the folder itself (tests, or a second install)
 #ifdef _WIN32
     const char* home = getenv("USERPROFILE");
     if (!home) home = getenv("HOME");

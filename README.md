@@ -26,14 +26,48 @@ With Yenv, you'll never have to worry about manual CMake builds or resolving rel
 
 ## Installation
 
-Because Yenv is responsible for installing everything else, you just need to bootstrap it once using `make`. 
+Because Yenv is responsible for installing everything else, you bootstrap it once. It runs on Linux, macOS and
+Windows. The installers bring what a fresh machine lacks (git, CMake and a C++17 compiler: the distribution's
+packages on Linux, the Xcode command line tools and Homebrew on macOS, the Visual Studio 2022 C++ Build Tools through
+winget or choco on Windows), build Yenv from source and put it in `~/.yenv/bin` on your `PATH`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/phdgamer0/yenv/main/install.sh | sh          # Linux, macOS
+```
+```powershell
+irm https://raw.githubusercontent.com/phdgamer0/yenv/main/install.ps1 | iex              # Windows (PowerShell)
+```
+
+After that every `yenv install` also installs the system packages the part needs before it builds (for example
+X11 and GL headers for raylib, OpenSSL for crypto and httplib; `sudo` asks for your password on Linux). `yenv deps
+<part...>` does only that step; `YENV_NO_SYSTEM_PACKAGES=1` turns it off. `YENV_HOME` moves Yenv's folder (default `~/.yenv`).
+
+By hand, if you prefer:
+
+**Linux and macOS:**
 
 ```bash
 git clone https://github.com/phdgamer0/yenv.git
 cd yenv
 make install
 ```
-*Note: `make install` will automatically detect your core count, compile with `-O3 -march=native -flto` for maximum performance, and request `sudo` to move the `yenv` binary into your system's global `/usr/local/bin` path.*
+*`make install` compiles with `-O3 -flto` on all cores and asks for `sudo` to copy `yenv` to `/usr/local/bin`.*
+
+**Windows (PowerShell):**
+
+```powershell
+git clone https://github.com/phdgamer0/yenv.git
+cd yenv
+cmake -S . -B build
+cmake --build build --config Release
+New-Item -ItemType Directory -Force "$env:USERPROFILE\.yenv\bin" | Out-Null
+Copy-Item build\Release\yenv.exe "$env:USERPROFILE\.yenv\bin\"
+[Environment]::SetEnvironmentVariable("Path", [Environment]::GetEnvironmentVariable("Path", "User") + ";$env:USERPROFILE\.yenv\bin", "User")
+```
+*Open a new terminal afterwards. `yenv update yenv` can replace the running `yenv.exe`: the old file is moved aside
+and deleted at the next start. Editors go where they look for them: Neovim under `%LOCALAPPDATA%\nvim-data`, Emacs
+under `%APPDATA%\.emacs.d` (or `%HOME%` when set), VS Code through `code` or `%USERPROFILE%\.vscode\extensions`.*
+
 
 ---
 

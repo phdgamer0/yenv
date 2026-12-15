@@ -12,6 +12,17 @@
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include <filesystem>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace fs = std::filesystem;
 using json = nlohmann::json;
@@ -232,6 +243,202 @@ struct Rollback {
     ~Rollback() { if (armed && !old.empty()) utils::execArgs({"git", "-C", dir, "checkout", "--quiet", "--detach", old}); }
 };
 
+// ---------------------------------------------------------------- system packages
+// What a fresh machine needs before a part can be built: "tools" (git, cmake, a C++ compiler) for everything, plus
+// per part the development packages its build looks for. Missing ones are installed before the build (sudo on
+// Linux, brew on macOS, winget or choco on Windows). YENV_NO_SYSTEM_PACKAGES=1 skips the step.
+struct SysPkgs { std::vector<std::string> apt, dnf, pacman, zypper, brew; };
+static const std::map<std::string, SysPkgs> kSysPkgs = {
+    {"tools", {{"git", "cmake", "g++", "make", "pkg-config"}, {"git", "cmake", "gcc-c++", "make", "pkgconf-pkg-config"},
+               {"git", "cmake", "gcc", "make", "pkgconf"}, {"git", "cmake", "gcc-c++", "make", "pkg-config"}, {"cmake", "pkg-config"}}},
+    // X11/XTest power the Events module (it builds without them as a no-op)
+    {"ymm", {{"libx11-dev", "libxtst-dev"}, {"libX11-devel", "libXtst-devel"}, {"libx11", "libxtst"}, {"libX11-devel", "libXtst-devel"}, {}}},
+    {"lib:raylib", {{"libx11-dev", "libxrandr-dev", "libxinerama-dev", "libxcursor-dev", "libxi-dev", "libgl1-mesa-dev"},
+                    {"libX11-devel", "libXrandr-devel", "libXinerama-devel", "libXcursor-devel", "libXi-devel", "mesa-libGL-devel"},
+                    {"libx11", "libxrandr", "libxinerama", "libxcursor", "libxi", "mesa"},
+                    {"libX11-devel", "libXrandr-devel", "libXinerama-devel", "libXcursor-devel", "libXi-devel", "Mesa-libGL-devel"}, {}}},
+    {"lib:sdl3", {{"libx11-dev", "libxext-dev", "libxrandr-dev", "libxcursor-dev", "libxi-dev", "libxss-dev", "libxfixes-dev", "libxkbcommon-dev",
+                   "libwayland-dev", "wayland-protocols", "libegl1-mesa-dev", "libgl1-mesa-dev", "libasound2-dev", "libpulse-dev", "libudev-dev", "libdbus-1-dev"},
+                  {"libX11-devel", "libXext-devel", "libXrandr-devel", "libXcursor-devel", "libXi-devel", "libXScrnSaver-devel", "libXfixes-devel",
+                   "libxkbcommon-devel", "wayland-devel", "wayland-protocols-devel", "mesa-libEGL-devel", "mesa-libGL-devel", "alsa-lib-devel",
+                   "pulseaudio-libs-devel", "systemd-devel", "dbus-devel"},
+                  {"libx11", "libxext", "libxrandr", "libxcursor", "libxi", "libxss", "libxfixes", "libxkbcommon", "wayland", "wayland-protocols",
+                   "mesa", "alsa-lib", "libpulse", "systemd-libs", "dbus"},
+                  {"libX11-devel", "libXext-devel", "libXrandr-devel", "libXcursor-devel", "libXi-devel", "libXss-devel", "libXfixes-devel",
+                   "libxkbcommon-devel", "wayland-devel", "wayland-protocols-devel", "Mesa-libEGL-devel", "Mesa-libGL-devel", "alsa-devel",
+                   "libpulse-devel", "libudev-devel", "dbus-1-devel"}, {}}},
+    {"lib:crypto", {{"libssl-dev"}, {"openssl-devel"}, {"openssl"}, {"libopenssl-devel"}, {"openssl@3"}}},
+    {"lib:httplib", {{"libssl-dev", "zlib1g-dev", "libbrotli-dev", "libzstd-dev"}, {"openssl-devel", "zlib-devel", "brotli-devel", "libzstd-devel"},
+                     {"openssl", "zlib", "brotli", "zstd"}, {"libopenssl-devel", "zlib-devel", "libbrotli-devel", "libzstd-devel"}, {"openssl@3"}}},
+};
+
+static bool onPath(const std::string& prog);
+
+static bool haveCompiler() {
+#ifdef _WIN32
+    if (onPath("cl") || onPath("g++") || onPath("clang++")) return true;
+    // Visual Studio is found by CMake without being on PATH
+    const char* pf = getenv("ProgramFiles(x86)");
+    std::string vswhere = std::string(pf ? pf : "C:\\Program Files (x86)") + "\\Microsoft Visual Studio\\Installer\\vswhere.exe";
+    std::string out;
+    return fs::exists(vswhere) && utils::captureArgs({vswhere, "-latest", "-products", "*", "-requires",
+                                                      "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath"}, out) && !out.empty();
+#else
+    return onPath("c++") || onPath("g++") || onPath("clang++");
+#endif
+}
+
+#ifdef _WIN32
+// Programs installed by winget or choco are on the registry PATH, not yet in this process's PATH.
+static void refreshPathFromRegistry() {
+    auto read = [](HKEY root, const wchar_t* key) {
+        wchar_t buf[32767];
+        DWORD n = sizeof buf;
+        if (RegGetValueW(root, key, L"Path", RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, nullptr, buf, &n) != ERROR_SUCCESS) return std::wstring();
+        wchar_t exp[32767];
+        DWORD m = ExpandEnvironmentStringsW(buf, exp, 32767);
+        return (m > 0 && m <= 32767) ? std::wstring(exp) : std::wstring(buf);
+    };
+    std::wstring p = read(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment") + L";" +
+                     read(HKEY_CURRENT_USER, L"Environment");
+    wchar_t cur[32767];
+    DWORD n = GetEnvironmentVariableW(L"Path", cur, 32767);
+    if (n > 0 && n < 32767) p += L";" + std::wstring(cur);
+    SetEnvironmentVariableW(L"Path", p.c_str());
+    int len = WideCharToMultiByte(CP_UTF8, 0, p.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    std::string u(len > 0 ? len - 1 : 0, '\0');
+    if (len > 1) WideCharToMultiByte(CP_UTF8, 0, p.c_str(), -1, &u[0], len, nullptr, nullptr);
+    _putenv_s("PATH", u.c_str()); // getenv() reads the CRT copy
+}
+
+static bool wingetOrChoco(const std::string& wingetId, const std::string& chocoName, const Argv& wingetExtra = {}) {
+    bool ok = false;
+    if (onPath("winget")) {
+        Argv a = {"winget", "install", "--id", wingetId, "-e", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"};
+        a.insert(a.end(), wingetExtra.begin(), wingetExtra.end());
+        ok = utils::execArgs(a);
+    }
+    if (!ok && !chocoName.empty() && onPath("choco")) ok = utils::execArgs({"choco", "install", "-y", chocoName});
+    refreshPathFromRegistry();
+    return ok;
+}
+
+// The folder of an OpenSSL install with headers and import libraries (a folder with only headers does not count).
+static std::string opensslRoot() {
+    std::vector<std::string> dirs;
+    if (const char* r = getenv("OPENSSL_ROOT_DIR")) dirs.push_back(r);
+    for (const char* d : {"C:/Program Files/OpenSSL-Win64", "C:/Program Files/OpenSSL", "C:/OpenSSL-Win64"}) dirs.push_back(d);
+    for (const auto& d : dirs) {
+        if (!fs::exists(d + "/include/openssl/ssl.h")) continue;
+        for (const char* lib : {"/lib/libcrypto.lib", "/lib/VC/x64/MD/libcrypto.lib", "/lib/VC/libcrypto64MD.lib"})
+            if (fs::exists(d + lib)) return d;
+    }
+    return "";
+}
+static bool haveOpenSSL() { return !opensslRoot().empty(); }
+#endif
+
+// Installs what `keys` need and is missing. False only when something needed could not be installed.
+static bool ensureSystemPackages(std::vector<std::string> keys) {
+    const char* off = getenv("YENV_NO_SYSTEM_PACKAGES");
+    if (off && *off && std::string(off) != "0") return true;
+    static std::set<std::string> done; // once per run
+    keys.insert(keys.begin(), "tools");
+    std::vector<std::string> todo;
+    for (const auto& k : keys) if (done.insert(k).second) todo.push_back(k);
+    if (todo.empty()) return true;
+    bool needTools = std::find(todo.begin(), todo.end(), "tools") != todo.end() && (!onPath("git") || !onPath("cmake") || !haveCompiler());
+#ifdef _WIN32
+    if (needTools) {
+        utils::header("Installing build tools (git, CMake, Visual Studio C++ Build Tools)...");
+        if (!onPath("git")) wingetOrChoco("Git.Git", "git");
+        if (!onPath("cmake")) wingetOrChoco("Kitware.CMake", "cmake");
+        if (!haveCompiler())
+            wingetOrChoco("Microsoft.VisualStudio.2022.BuildTools", "visualstudio2022buildtools",
+                          {"--override", "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"});
+        if (!onPath("git") || !onPath("cmake") || !haveCompiler()) {
+            utils::error("Git, CMake and the Visual Studio C++ Build Tools are needed; install them (winget or choco was not able to) and open a new terminal.");
+            return false;
+        }
+    }
+    for (const auto& k : todo)
+        if ((k == "lib:crypto" || k == "lib:httplib") && !haveOpenSSL()) {
+            utils::header("Installing OpenSSL (needed by " + k.substr(4) + ")...");
+            if (!wingetOrChoco("ShiningLight.OpenSSL.Dev", "openssl") || !haveOpenSSL()) {
+                utils::error("OpenSSL 3 with headers is needed: install it (https://slproweb.com/products/Win32OpenSSL.html) or set OPENSSL_ROOT_DIR.");
+                return false;
+            }
+        }
+    return true;
+#else
+    // the package manager and how to ask it whether a package is there
+    enum Mgr { None, Apt, Dnf, Pacman, Zypper, Brew } mgr = None;
+#ifdef __APPLE__
+    if (needTools && !haveCompiler()) {
+        utils::error("A C++ compiler is needed: run 'xcode-select --install', then try again.");
+        return false;
+    }
+    if (onPath("brew")) mgr = Brew;
+#else
+    if (onPath("apt-get")) mgr = Apt;
+    else if (onPath("dnf")) mgr = Dnf;
+    else if (onPath("pacman")) mgr = Pacman;
+    else if (onPath("zypper")) mgr = Zypper;
+#endif
+    std::vector<std::string> wanted;
+    for (const auto& k : todo) {
+        auto it = kSysPkgs.find(k);
+        if (it == kSysPkgs.end() || (k == "tools" && !needTools)) continue;
+        const auto& p = it->second;
+        const auto& list = mgr == Apt ? p.apt : mgr == Dnf ? p.dnf : mgr == Pacman ? p.pacman : mgr == Zypper ? p.zypper : p.brew;
+        for (const auto& x : list) if (std::find(wanted.begin(), wanted.end(), x) == wanted.end()) wanted.push_back(x);
+    }
+    if (wanted.empty()) return true;
+    if (mgr == None) {
+        if (needTools) { utils::error("git, cmake and a C++17 compiler are needed and no known package manager was found."); return false; }
+        return true; // unknown distribution: let the build say what it misses
+    }
+    std::vector<std::string> missing;
+    for (const auto& x : wanted) {
+        std::string out;
+        bool have = mgr == Apt      ? (utils::captureArgs({"dpkg-query", "-W", "-f=${Status}", x}, out) && out.find("ok installed") != std::string::npos)
+                  : mgr == Pacman   ? utils::captureArgs({"pacman", "-T", x}, out)
+                  : mgr == Brew     ? utils::captureArgs({"brew", "list", "--versions", x}, out)
+                                    : utils::captureArgs({"rpm", "-q", "--whatprovides", x}, out);
+        if (!have) missing.push_back(x);
+    }
+    if (missing.empty()) return true;
+    std::string names;
+    for (const auto& x : missing) names += " " + x;
+    utils::header("Installing system packages:" + names);
+    Argv pre;
+    if (mgr != Brew && geteuid() != 0) {
+        if (!onPath("sudo")) { utils::error("Not root and no sudo: install these as root, then try again:" + names); return false; }
+        pre = {"sudo"};
+    }
+    auto run = [&](Argv a) { a.insert(a.begin(), pre.begin(), pre.end()); return utils::execArgs(a); };
+    bool ok = false;
+    if (mgr == Apt) {
+        Argv a = {"env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "--no-install-recommends"};
+        a.insert(a.end(), missing.begin(), missing.end());
+        ok = run(a);
+        if (!ok) { run({"apt-get", "update"}); ok = run(a); } // a fresh machine may have no package lists yet
+    } else if (mgr == Dnf) {
+        Argv a = {"dnf", "install", "-y"}; a.insert(a.end(), missing.begin(), missing.end()); ok = run(a);
+    } else if (mgr == Pacman) {
+        Argv a = {"pacman", "-S", "--needed", "--noconfirm"}; a.insert(a.end(), missing.begin(), missing.end());
+        ok = run(a);
+        if (!ok) { a[1] = "-Syu"; ok = run(a); } // no package database yet
+    } else if (mgr == Zypper) {
+        Argv a = {"zypper", "--non-interactive", "install"}; a.insert(a.end(), missing.begin(), missing.end()); ok = run(a);
+    } else {
+        Argv a = {"brew", "install"}; a.insert(a.end(), missing.begin(), missing.end()); ok = run(a);
+    }
+    if (!ok) { utils::error("Could not install the system packages:" + names); return false; }
+    return true;
+#endif
+}
+
 static bool cmakeBuild(const std::string& dir, const Argv& extra = {}) {
     utils::info("Configuring CMake...");
     Argv cfg = {"cmake", "-S", dir, "-B", dir + "/build", "-DCMAKE_BUILD_TYPE=Release"};
@@ -257,6 +464,15 @@ static bool placeFiles(const FileList& files) {
         fs::path tmp = to; tmp += ".new";
         fs::copy_file(from, tmp, fs::copy_options::overwrite_existing, ec);
         if (!ec) fs::rename(tmp, to, ec);
+#ifdef _WIN32
+        if (ec) { // a running .exe (yenv itself, an open ymm-lsp) cannot be replaced, but it can be moved aside
+            std::error_code e2;
+            fs::path old = to; old += ".old";
+            fs::remove(old, e2);
+            fs::rename(to, old, e2);
+            if (!e2) { ec.clear(); fs::rename(tmp, to, ec); }
+        }
+#endif
         if (ec) { utils::error("Cannot install " + to.string() + ": " + ec.message()); return false; }
     }
     return true;
@@ -266,13 +482,17 @@ static bool placeFiles(const FileList& files) {
 static bool findYmmBuild(const std::string& tc, FileList& out) {
     fs::path exe = tc + "/build/release/" + exeName("ymm");
     if (!fs::exists(exe)) exe = tc + "/build/" + exeName("ymm"); // fallback
+    for (const char* d : {"/build/release/Release/", "/build/Release/"}) // Visual Studio (multi-config) puts it a level deeper
+        if (!fs::exists(exe)) exe = tc + d + exeName("ymm");
     if (!fs::exists(exe)) { utils::error("Could not find compiled ymm binary."); return false; }
     fs::path bin = G() + "/bin";
     out.push_back({exe, bin / exeName("ymm")});
     // ymm loads libylang_core from its own directory; ship it alongside
     for (const auto& e : fs::directory_iterator(exe.parent_path())) {
         std::string f = e.path().filename().string();
-        if (f.rfind("libylang_core", 0) == 0 || f.rfind("ylang_core", 0) == 0) out.push_back({e.path(), bin / f});
+        std::string ext = e.path().extension().string();
+        bool shared = ext == ".so" || ext == ".dylib" || ext == ".dll" || f.find(".so.") != std::string::npos;
+        if (shared && (f.rfind("libylang_core", 0) == 0 || f.rfind("ylang_core", 0) == 0)) out.push_back({e.path(), bin / f});
     }
     return true;
 }
@@ -290,9 +510,19 @@ static bool buildLib(const std::string& name, const std::string& ref, bool fetch
         utils::info("Library kit missing, installing it first.");
         if (!installKit("")) return false;
     }
+    if (!ensureSystemPackages({"lib:" + name})) return false;
     if (fetch && !syncRepo(dir, repoUrl(repoOf("lib:" + name)), ref)) return false;
     if (!fs::exists(dir + "/CMakeLists.txt")) { utils::error("No library sources in " + dir); return false; }
-    if (!cmakeBuild(dir, {"-DYLANG_DIR=" + tc, "-DYLIB_KIT_DIR=" + srcDir("kit")})) return false;
+    Argv cfg = {"-DYLANG_DIR=" + tc, "-DYLIB_KIT_DIR=" + srcDir("kit")};
+#ifdef _WIN32
+    std::string ssl = opensslRoot(); // an incomplete OpenSSL folder may come first in CMake's own search
+    if (!ssl.empty()) cfg.push_back("-DOPENSSL_ROOT_DIR=" + ssl);
+#endif
+#ifdef __APPLE__
+    std::string ssl; // brew's openssl@3 is keg-only: CMake does not look there by itself
+    if (onPath("brew") && utils::captureArgs({"brew", "--prefix", "openssl@3"}, ssl) && fs::exists(ssl)) cfg.push_back("-DOPENSSL_ROOT_DIR=" + ssl);
+#endif
+    if (!cmakeBuild(dir, cfg)) return false;
     commit = headHash(dir);
 
     // install whatever module the repo builds (repo name and module name can differ, e.g. y-lib-httplib -> liby-http)
@@ -347,6 +577,7 @@ bool installYmm(const std::string& refIn) {
     utils::header("Installing Ymm" + (ref.empty() ? std::string(" (default branch)") : " from '" + ref + "'") + "...");
     if (!utils::createDir(G() + "/bin")) { utils::error("Cannot create " + G()); return false; }
 
+    if (!ensureSystemPackages({"ymm"})) return false;
     Rollback rb(tc);
     if (!syncRepo(tc, repoUrl(repoOf("ymm")), ref)) return false;
     if (!cmakeBuild(tc)) { utils::error("Build failed; the installed ymm and libraries are unchanged."); return false; }
@@ -374,7 +605,7 @@ bool installYmm(const std::string& refIn) {
     utils::success("Ymm installed successfully!");
     utils::info("Make sure to add " + G() + "/bin to your PATH environment variable.");
 #ifdef _WIN32
-    std::cout << utils::YELLOW << "[Environment]::SetEnvironmentVariable(\"Path\", $env:Path + \";" << G() << "/bin\", \"User\")  # PowerShell\n" << utils::RESET;
+    std::cout << utils::YELLOW << "[Environment]::SetEnvironmentVariable(\"Path\", [Environment]::GetEnvironmentVariable(\"Path\", \"User\") + \";" << G() << "/bin\", \"User\")  # PowerShell\n" << utils::RESET;
 #else
     std::cout << utils::YELLOW << "export PATH=\"$HOME/.yenv/bin:$PATH\"\n" << utils::RESET;
 #endif
@@ -398,6 +629,7 @@ bool installLibrary(const std::string& name, const std::string& refIn) {
 static bool installKit(const std::string& refIn) {
     std::string ref = resolveRef("kit", refIn);
     utils::header("Installing library kit...");
+    if (!ensureSystemPackages({})) return false;
     Rollback rb(srcDir("kit"));
     if (!syncRepo(srcDir("kit"), repoUrl(repoOf("kit")), ref)) return false;
     rb.armed = false;
@@ -410,6 +642,7 @@ static bool installKit(const std::string& refIn) {
 bool installLsp(const std::string& refIn) {
     std::string ref = resolveRef("lsp", refIn), dir = srcDir("lsp");
     utils::header("Installing the language server...");
+    if (!ensureSystemPackages({})) return false;
     Rollback rb(dir);
     if (!syncRepo(dir, repoUrl(repoOf("lsp")), ref)) return false;
     if (!cmakeBuild(dir)) return false;
@@ -435,9 +668,15 @@ static bool onPath(const std::string& prog) {
 #else
     const char sep = ':';
 #endif
+#ifdef _WIN32
+    const std::vector<std::string> names = {prog + ".exe", prog + ".cmd", prog + ".bat"}; // VS Code's `code` is code.cmd
+#else
+    const std::vector<std::string> names = {prog};
+#endif
     while (std::getline(ss, d, sep)) {
         std::error_code ec;
-        if (!d.empty() && fs::is_regular_file(fs::path(d) / exeName(prog), ec)) return true;
+        for (const auto& n : names)
+            if (!d.empty() && fs::is_regular_file(fs::path(d) / n, ec)) return true;
     }
     return false;
 }
@@ -494,16 +733,29 @@ static bool installEditor(const fs::path& repo, const std::string& target) {
     }
     if (target == "nvim") {
         if (!fs::is_directory(repo / "nvim")) { utils::error("The editors repo has no nvim/ folder (yet)."); return false; }
+        // Neovim's stdpath('data'): $XDG_DATA_HOME/nvim, ~/.local/share/nvim; on Windows ...\nvim-data under LOCALAPPDATA
         const char* x = getenv("XDG_DATA_HOME");
-        fs::path data = (x && *x) ? fs::path(x) : home / ".local/share";
-        fs::path dst = data / "nvim/site/pack/ymm/start/ymm";
+#ifdef _WIN32
+        const char* la = getenv("LOCALAPPDATA");
+        fs::path data = ((x && *x) ? fs::path(x) : (la && *la) ? fs::path(la) : home / "AppData/Local") / "nvim-data";
+#else
+        fs::path data = ((x && *x) ? fs::path(x) : home / ".local/share") / "nvim";
+#endif
+        fs::path dst = data / "site/pack/ymm/start/ymm";
         if (!replaceTree(repo / "nvim", dst)) return false;
         utils::success("Neovim plugin installed to " + dst.string());
         return true;
     }
     if (target == "emacs") {
         if (!fs::is_directory(repo / "emacs")) { utils::error("The editors repo has no emacs/ folder (yet)."); return false; }
-        fs::path dst = home / ".emacs.d/ymm";
+        fs::path emacsHome = home; // Emacs's ~: HOME, on Windows APPDATA when HOME is not set
+#ifdef _WIN32
+        const char* eh = getenv("HOME");
+        const char* ad = getenv("APPDATA");
+        if (eh && *eh) emacsHome = eh;
+        else if (ad && *ad) emacsHome = ad;
+#endif
+        fs::path dst = emacsHome / ".emacs.d/ymm";
         if (!replaceTree(repo / "emacs", dst)) return false;
         std::string feature = "ymm-mode";
         for (const auto& e : fs::directory_iterator(dst, ec))
@@ -526,6 +778,7 @@ bool installEditors(const std::string& refIn, std::vector<std::string> targets) 
         if (onPath("emacs")) targets.push_back("emacs");
         if (targets.empty()) { utils::error("No editor detected. Name one: yenv install editors vscode|nvim|emacs"); return false; }
     }
+    if (!ensureSystemPackages({})) return false;
     Rollback rb(dir);
     if (!syncRepo(dir, repoUrl(repoOf("editors")), ref)) return false;
     bool ok = true;
@@ -547,6 +800,7 @@ bool installEditors(const std::string& refIn, std::vector<std::string> targets) 
 bool installYenv() {
     std::string ref = resolveRef("yenv", ""), dir = srcDir("yenv");
     utils::header("Updating Yenv...");
+    if (!ensureSystemPackages({})) return false;
     Rollback rb(dir);
     if (!syncRepo(dir, repoUrl(repoOf("yenv")), ref) || !cmakeBuild(dir)) return false;
     std::string built;
@@ -888,6 +1142,13 @@ static const char* kHelp[][2] = {
 "Usage: yenv list\n"
 "\n"
 "Prints installed components with their branch and commit."},
+{"deps",
+"Usage: yenv deps [part...]\n"
+"\n"
+"Installs what a fresh machine needs to build the parts: git, cmake and a C++ compiler always, and the\n"
+"development packages of each named part (ymm, raylib, sdl3, crypto, httplib, ...; 'all' for every one).\n"
+"Linux: apt, dnf, pacman or zypper through sudo; macOS: brew (and xcode-select for the compiler); Windows:\n"
+"winget or choco. 'yenv install' does this by itself before each build; YENV_NO_SYSTEM_PACKAGES=1 turns it off."},
 {"init", "Usage: yenv init <name>\n\nCreates a new project folder with src/main.ymm and ymm.json."},
 {"build", "Usage: yenv build [dev|release] [path] [compiler args...]\n\nCompiles the project entry point into build/."},
 {"run", "Usage: yenv run [dev|release] [path] [program args...]\n\nRuns the project (default: from source)."},
@@ -906,6 +1167,7 @@ void printHelp() {
     std::cout << "  update [component...]            Updates everything installed (or the named ones), following stored branches.\n";
     std::cout << "  outdated | check                 Shows installed vs remote commit per component; changes nothing.\n";
     std::cout << "  list                             Installed components, branch and commit.\n";
+    std::cout << "  deps [part...]                   Installs the system packages the parts need (done by install too).\n";
     std::cout << "  init <name>                      Initializes a new Ymm project.\n";
     std::cout << "  build [mode]                     Builds the project (modes: dev, release).\n";
     std::cout << "  run [mode]                       Runs the project (modes: default, dev, release).\n";
@@ -1132,6 +1394,18 @@ int run(int argc, char** argv) {
         if (command == "update") return handleUpdate(args);
         if (command == "outdated" || command == "check") return handleOutdated(args);
         if (command == "list") return handleList(args);
+        if (command == "deps") {
+            if (wantsHelp("deps", args)) return 0;
+            std::vector<std::string> keys;
+            for (const auto& a : args) {
+                if (a == "all") { for (const auto& l : kLibs) keys.push_back("lib:" + l); keys.push_back("ymm"); continue; }
+                if (!utils::isValidName(a)) { utils::error("Invalid name: " + a); return 1; }
+                keys.push_back(a == "ymm" || a == "tools" ? a : "lib:" + a);
+            }
+            if (!ensureSystemPackages(keys)) return 1;
+            utils::success("System packages are in place.");
+            return 0;
+        }
         if (command == "help" || command == "--help" || command == "-h") {
             if (!args.empty() && wantsHelp(args[0], {"--help"})) return 0;
             printHelp();
