@@ -1,0 +1,47 @@
+# Temporary: lives only on the `ci` branch while porting; the branch is deleted once everything is green.
+name: ci
+on:
+  push:
+    branches: [ci]
+  workflow_dispatch:
+
+jobs:
+  # the whole way on a fresh machine: installer, language, three libraries, a program using them
+  end-to-end:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, image: "ubuntu:24.04", required: true }
+          - { os: macos-latest, image: "", required: false }
+          - { os: windows-latest, image: "", required: false }
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.image }}
+        timeout-minutes: 150
+    defaults: { run: { shell: bash } }
+    env: { YENV_JOBS: "4" }
+    steps:
+      - uses: actions/checkout@v4
+      - name: install yenv
+        if: runner.os != 'Windows'
+        env: { YENV_SOURCE: "${{ github.workspace }}" }
+        run: sh install.sh
+      - name: install yenv (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:YENV_SOURCE = "$pwd"
+          ./install.ps1
+      - name: yenv install ymm, json, crypto, raylib
+        run: |
+          Y=$HOME/.yenv/bin/yenv; [ -x "$USERPROFILE/.yenv/bin/yenv.exe" ] && Y="$USERPROFILE/.yenv/bin/yenv.exe"
+          "$Y" install ymm --branch feature-transpiler
+          "$Y" install json
+          "$Y" install crypto
+          "$Y" install raylib
+      - name: Run a program that uses them
+        run: |
+          B=$HOME/.yenv/bin; [ -d "$USERPROFILE/.yenv/bin" ] && B="$USERPROFILE/.yenv/bin"
+          cd tests/ci/e2e
+          "$B/ymm" main.ymm | tr -d '\r' | grep -v "^Program finished" > out.txt
+          diff -u expected.txt out.txt

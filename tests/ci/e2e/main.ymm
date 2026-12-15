@@ -1,0 +1,9 @@
+import Json
+import Crypto
+import Raylib
+
+define function main(): {
+   println(Json.stringify({"a": 1}))
+   println(Crypto.sha256("abc"))
+   println(Raylib.Key.A)
+}
