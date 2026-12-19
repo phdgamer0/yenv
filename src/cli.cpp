@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <map>
 #include <set>
@@ -589,6 +590,7 @@ bool installYmm(const std::string& refIn) {
     for (auto& [k, v] : s["components"].items()) {
         if (!isLib(k)) continue;
         std::string name = k.substr(4), commit;
+        if (v.value("kind", "cpp") == "ymm") continue; // nothing to rebuild
         utils::info("Rebuilding library " + name + " against the new headers...");
         if (!buildLib(name, "", false, files, commit)) {
             utils::error("Library " + name + " does not build against this ymm; nothing was changed.");
@@ -612,16 +614,243 @@ bool installYmm(const std::string& refIn) {
     return true;
 }
 
-bool installLibrary(const std::string& name, const std::string& refIn) {
-    std::string key = "lib:" + name, ref = resolveRef(key, refIn);
-    utils::header("Installing external library: " + name + (ref.empty() ? "" : "@" + ref) + "...");
+// ---------------------------------------------------------------- library index and manifest
+// The index is the git repository y-lib-index (libs/<name>.json: repo URL, kind, versions -> tag, commit, ABI list),
+// cloned to ~/.yenv/index. YENV_INDEX_URL replaces its URL. A library manifest is ylib.json in the library's root.
+static json readJsonFile(const fs::path& p) {
+    std::error_code ec;
+    if (!fs::is_regular_file(p, ec)) return json();
+    try { std::ifstream f(p); return json::parse(f); } catch (...) { return json(); }
+}
+
+static std::string lowerStr(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char ch) { return (char)std::tolower(ch); });
+    return s;
+}
+
+static std::string indexDir() { return G() + "/index"; }
+
+static bool syncIndex() {
+    static int state = 0; // 0 not tried, 1 ok, 2 failed
+    if (!state) {
+        const char* u = getenv("YENV_INDEX_URL");
+        std::string url = (u && *u) ? u : repoUrl("y-lib-index");
+        if (url[0] == '-') { state = 2; return false; }
+        utils::info("Reading the library index...");
+        state = syncRepo(indexDir(), url, "main") ? 1 : 2;
+        if (state == 2) utils::warn("The library index is not reachable; libraries that are not installed yet are looked up as y-lib-<name> repositories.");
+    }
+    return state == 1;
+}
+
+static json indexEntry(const std::string& name) {
+    if (!syncIndex()) return json();
+    json e = readJsonFile(indexDir() + "/libs/" + name + ".json");
+    if (!e.is_object() || !e.contains("repo") || !e["repo"].is_string() || !e.contains("versions") || !e["versions"].is_object()) return json();
+    return e;
+}
+
+// x.y.z -> comparable triple; anything else sorts first
+static std::array<long, 3> semver(const std::string& v) {
+    std::array<long, 3> r = {-1, 0, 0};
+    long a, b, c;
+    if (sscanf(v.c_str(), "%ld.%ld.%ld", &a, &b, &c) == 3) r = {a, b, c};
+    return r;
+}
+
+static std::string newestVersion(const json& versions) {
+    std::string best;
+    for (auto& [v, d] : versions.items()) if (best.empty() || semver(v) > semver(best)) best = v;
+    return best;
+}
+
+// "*", "", "x.y.z", ">=x.y.z", "^x.y.z": other forms are accepted
+static bool versionSatisfies(const std::string& have, const std::string& req) {
+    if (req.empty() || req == "*") return true;
+    auto h = semver(have);
+    if (req.rfind(">=", 0) == 0) return h >= semver(req.substr(2));
+    if (req[0] == '^') { auto r = semver(req.substr(1)); return h[0] == r[0] && h >= r; }
+    if (isdigit((unsigned char)req[0])) return h == semver(req);
+    return true;
+}
+
+static int toolchainAbi() {
+    std::ifstream f(G() + "/toolchain/include/ylang/abi.hpp");
+    std::string line;
+    static const std::regex re(R"(#define\s+YLANG_ABI_VERSION\s+(\d+))");
+    std::smatch m;
+    while (std::getline(f, line)) if (std::regex_search(line, m, re)) return std::stoi(m[1]);
+    return 0;
+}
+
+// What a ylib.json must say. Returns the problems (empty = fine); the same rules as tools/validate.py of y-lib-index.
+static std::vector<std::string> manifestProblems(const json& m, const std::string& libName, const std::string& kind, const std::string& version) {
+    std::vector<std::string> p;
+    if (!m.is_object()) return {"ylib.json is not a JSON object"};
+    auto str = [&](const char* k) { return m.contains(k) && m[k].is_string() ? m[k].get<std::string>() : std::string(); };
+    if (str("name").empty()) p.push_back("'name' is missing");
+    else if (!libName.empty() && lowerStr(str("name")) != lowerStr(libName)) p.push_back("'name' is \"" + str("name") + "\", the library is called \"" + libName + "\"");
+    static const std::regex ver(R"(^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z.-]+)?$)");
+    if (!std::regex_match(str("version"), ver)) p.push_back("'version' must be x.y.z");
+    else if (!version.empty() && str("version") != version) p.push_back("'version' is " + str("version") + ", expected " + version);
+    if (str("kind") != "cpp" && str("kind") != "ymm") p.push_back("'kind' must be \"cpp\" or \"ymm\"");
+    else if (!kind.empty() && str("kind") != kind) p.push_back("'kind' is " + str("kind") + ", expected " + kind);
+    bool hasEntry = !str("entry").empty(), hasModules = m.contains("modules") && m["modules"].is_array() && !m["modules"].empty();
+    if (!hasEntry && !hasModules) p.push_back("needs 'entry' (the library file) or a 'modules' list");
+    if (str("kind") == "cpp" && !(m.contains("abi") && m["abi"].is_number_integer() && m["abi"].get<int>() >= 1)) p.push_back("a cpp library needs 'abi' (YLANG_ABI_VERSION it was built for)");
+    if (m.contains("dependencies") && !m["dependencies"].is_object()) p.push_back("'dependencies' must be an object");
+    if (str("kind") == "ymm" && hasEntry) {
+        std::string e = str("entry");
+        if (e.size() < 5 || e.compare(e.size() - 4, 4, ".ymm") != 0 || e.find("..") != std::string::npos || e[0] == '/') p.push_back("'entry' of a ymm library must be a relative .ymm file");
+    }
+    return p;
+}
+
+static bool looksLikeUrl(const std::string& s) {
+    return s.find("://") != std::string::npos || s.rfind("git@", 0) == 0 || (s.size() > 4 && s.compare(s.size() - 4, 4, ".git") == 0);
+}
+
+// y-lib-json.git, https://host/x/y-lib-json/ -> json
+static std::string nameFromUrl(std::string u) {
+    while (!u.empty() && u.back() == '/') u.pop_back();
+    size_t cut = u.find_last_of("/:");
+    std::string n = cut == std::string::npos ? u : u.substr(cut + 1);
+    if (n.size() > 4 && n.compare(n.size() - 4, 4, ".git") == 0) n.resize(n.size() - 4);
+    if (n.rfind("y-lib-", 0) == 0) n = n.substr(6);
+    return n;
+}
+
+// Libraries that are not C++ ones: the folder ymm searches for `import "name.ymm"` (see src/installed_ymm.hpp of y---lang)
+static fs::path ymmLibDir(const std::string& name) { return fs::path(G()) / "lib" / "ymm" / name; }
+
+static bool placeYmmLibrary(const std::string& name, const std::string& src, const json& man) {
+    std::string entry = man.value("entry", "");
+    if (entry.empty() || !fs::is_regular_file(fs::path(src) / entry)) {
+        utils::error("The entry file '" + entry + "' named in ylib.json is not in the repository.");
+        return false;
+    }
+    fs::path dest = ymmLibDir(name), stage = dest; stage += ".new";
+    std::error_code ec;
+    fs::remove_all(stage, ec);
+    fs::create_directories(stage, ec);
+    for (const auto& e : fs::directory_iterator(src, ec)) {
+        std::string f = e.path().filename().string();
+        if (f == ".git" || f == ".github" || f == "tests" || f == "build") continue;
+        fs::copy(e.path(), stage / f, fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
+        if (ec) { utils::error("Cannot copy " + f + ": " + ec.message()); fs::remove_all(stage, ec); return false; }
+    }
+    fs::remove_all(dest, ec);
+    fs::rename(stage, dest, ec);
+    if (ec) { utils::error("Cannot install " + dest.string() + ": " + ec.message()); return false; }
+    utils::success("Installed " + dest.string());
+    utils::info("Use it with: import \"" + fs::path(entry).filename().string() + "\"  (or import \"" + entry + "\")");
+    return true;
+}
+
+static bool libInstalled(const std::string& name);
+
+// name: the library name (or the name derived from a URL); urlIn: a git URL to install from (skips the index).
+// refIn: a version of the index, a tag, a branch or a commit. Without one an index library gets its newest version
+// and keeps following the index on `yenv update`.
+bool installLibrary(const std::string& name, const std::string& refIn, const std::string& urlIn = "", int depth = 0) {
+    std::string key = "lib:" + name;
+    json st = loadState();
+    json old = st["components"].contains(key) ? st["components"][key] : json::object();
+    bool tracking = old.value("index", false) && !old.value("pinned", false);
+    std::string ref = refIn;
+    if (ref.empty() && !tracking) ref = resolveRef(key, "");
+    std::string url = urlIn, kind, version;
+    json abis; bool fromIndex = false;
+    if (url.empty()) {
+        json e = indexEntry(name);
+        if (e.is_object()) {
+            fromIndex = true; url = e["repo"].get<std::string>(); kind = e.value("kind", "");
+            const json& vs = e["versions"];
+            std::string pick;
+            if (ref.empty()) pick = newestVersion(vs);
+            else if (vs.contains(ref)) pick = ref;
+            else for (auto& [v, d] : vs.items()) if (d.value("tag", "") == ref) pick = v;
+            if (!pick.empty()) { ref = vs[pick].value("tag", ""); version = pick; abis = vs[pick].value("abi", json::array()); }
+            else if (ref.empty()) { utils::error("The index lists no version of " + name + "."); return false; }
+        } else if (old.contains("url") && old["url"].is_string()) url = old["url"].get<std::string>();
+        else url = repoUrl(repoOf(key));
+    }
+    if (url.empty() || url[0] == '-') { utils::error("Invalid repository URL."); return false; }
+    utils::header("Installing external library: " + name + (version.empty() ? (ref.empty() ? "" : "@" + ref) : "@" + version) + (fromIndex ? " (from the index)" : "") + "...");
+
     Rollback rb(srcDir(key));
+    if (!syncRepo(srcDir(key), url, ref)) return false;
+    std::string src = srcDir(key);
+    json man = readJsonFile(src + "/ylib.json");
+    if (!man.is_object()) {
+        if (!fs::exists(src + "/CMakeLists.txt")) { utils::error("The repository has neither ylib.json nor a CMakeLists.txt: not a y-- library."); return false; }
+        utils::warn("No ylib.json in the repository (a library from before manifests): building it as a C++ library.");
+        man = json::object();
+    } else {
+        auto problems = manifestProblems(man, name, kind, version);
+        if (!problems.empty()) {
+            for (const auto& p : problems) utils::error("ylib.json: " + p);
+            return false;
+        }
+    }
+    if (kind.empty()) kind = man.value("kind", "cpp");
+    if (version.empty()) version = man.value("version", "");
+
+    if (kind == "cpp") {
+        int have = toolchainAbi(), want = man.value("abi", 0);
+        std::vector<int> ok;
+        if (abis.is_array()) for (auto& a : abis) if (a.is_number_integer()) ok.push_back(a.get<int>());
+        if (ok.empty() && want) ok.push_back(want);
+        if (have && !ok.empty() && std::find(ok.begin(), ok.end(), have) == ok.end()) {
+            std::string list;
+            for (int a : ok) list += (list.empty() ? "" : ", ") + std::to_string(a);
+            utils::error(name + (version.empty() ? "" : " " + version) + " is made for ymm ABI " + list + ", the installed ymm is ABI " + std::to_string(have) + ".");
+            utils::info("Update the library (yenv install " + name + ") or the language (yenv update ymm), whichever is behind.");
+            return false;
+        }
+    }
+    if (man.contains("dependencies") && man["dependencies"].is_object() && depth < 5)
+        for (auto& [dep, req] : man["dependencies"].items()) {
+            if (lowerStr(dep) == lowerStr(name) || !utils::isValidName(dep)) continue;
+            std::string r = req.is_string() ? req.get<std::string>() : "*";
+            if (!libInstalled(lowerStr(dep))) {
+                utils::info(name + " needs " + dep + (r == "*" ? "" : " " + r) + ", installing it first.");
+                if (!installLibrary(lowerStr(dep), "", "", depth + 1)) return false;
+            } else {
+                json s2 = loadState();
+                std::string have = s2["components"]["lib:" + lowerStr(dep)].value("version", "");
+                if (!have.empty() && !versionSatisfies(have, r)) utils::warn(name + " wants " + dep + " " + r + ", installed is " + have + ". Run 'yenv install " + lowerStr(dep) + "'.");
+            }
+        }
+
+    std::string commit = headHash(src);
+    json extra = {{"url", url}, {"kind", kind}, {"version", version}, {"index", fromIndex}, {"pinned", !refIn.empty()}};
+    if (kind == "ymm") {
+        if (!placeYmmLibrary(name, src, man)) return false;
+        rb.armed = false;
+        record(key, ref, commit, extra);
+        return true;
+    }
     FileList files;
-    std::string commit;
-    if (!buildLib(name, ref, true, files, commit)) return false;
+    if (!buildLib(name, ref, false, files, commit)) return false;
+    // the manifest next to the library: <module>.ylib.json (the strict checker's third candidate), and <Module>.json when
+    // the manifest carries the signatures itself and no docs/*.json provides them
+    fs::path outLib = G() + "/lib";
+    std::vector<std::string> modules;
+    if (man.contains("modules") && man["modules"].is_array()) for (auto& m : man["modules"]) modules.push_back(m.value("module", ""));
+    else modules.push_back(man.value("module", man.value("name", name)));
+    bool carries = man.contains("functions") || man.contains("classes") || man.contains("signatures");
+    for (const auto& mod : modules) {
+        if (mod.empty() || !utils::isValidName(mod)) continue;
+        files.push_back({fs::path(src) / "ylib.json", outLib / (lowerStr(mod) + ".ylib.json")});
+        bool provided = false;
+        for (const auto& f : files) if (lowerStr(f.second.filename().string()) == lowerStr(mod) + ".json") provided = true;
+        if (carries && !provided && modules.size() == 1) files.push_back({fs::path(src) / "ylib.json", outLib / (mod + ".json")});
+    }
+    if (!fs::exists(fs::path(src) / "ylib.json")) files.erase(std::remove_if(files.begin(), files.end(), [](const std::pair<fs::path, fs::path>& f) { return f.first.filename() == "ylib.json"; }), files.end());
     if (!placeFiles(files)) return false;
     rb.armed = false;
-    record(key, ref, commit);
+    record(key, ref, commit, extra);
     for (const auto& f : files) if (f.second.extension() != ".json") utils::success("Installed module " + f.second.filename().string());
     return true;
 }
@@ -1115,8 +1344,11 @@ static const char* kHelp[][2] = {
 "  lsp [--branch b]            the language server (ymm-lsp)\n"
 "  editors [vscode|nvim|emacs]...   editor support (alias: syntax-highlighter); without names,\n"
 "                              every editor found on this machine\n"
-"  <lib>[@ref]                 a library: raylib sdl3 audio tui httplib crypto json qrgen opennn, or any\n"
-"                              y-lib-<name> repo. --branch <b> is the same as @b.\n"
+"  <lib>[@ref]                 a library of the index (y-lib-index; @ref is a version, tag or branch), or a\n"
+"                              y-lib-<name> repo when the index does not know it. --branch <b> is the same as @b.\n"
+"                              C++ libraries are built (ABI checked against the installed ymm), .ymm libraries are\n"
+"                              copied to ~/.yenv/lib/ymm/<name>, which `import \"x.ymm\"` searches.\n"
+"  <git URL> [--branch b]      a library that is not in the index, straight from its repository\n"
 "  (no target)                 inside a project: add imported libraries to ymm.json, install the dependencies\n"
 "                              and reinstall those whose installed ref differs from ymm.json\n"
 "\n"
@@ -1127,6 +1359,12 @@ static const char* kHelp[][2] = {
 "installed files are replaced only when everything built, so a failed build changes nothing.\n"
 "Environment: YENV_REPO_BASE (default https://github.com/phdgamer0/), YENV_REPO_MAP (a=b,c=d renames\n"
 "repos, e.g. ymm-lsp=ymmLSP), YENV_JOBS (build parallelism)."},
+{"submit",
+"Usage: yenv submit [<library folder>]   (alias: yenv publish)\n"
+"\n"
+"Checks a library before it goes into the index (y-lib-index): ylib.json (name, version, kind, entry, ABI,\n"
+"dependencies, signatures), the git remote, the release tag (v<version>) and that the tag is pushed. Prints the\n"
+"index entry and the steps of the pull request. It changes nothing and does not open the pull request."},
 {"update",
 "Usage: yenv update [component...]\n"
 "\n"
@@ -1162,7 +1400,8 @@ void printHelp() {
     std::cout << "  install ymm [--branch b]         The language (any branch, e.g. feature-transpiler, unified, main).\n";
     std::cout << "  install lsp [--branch b]         The language server.\n";
     std::cout << "  install editors [vscode|nvim|emacs]...   Editor support (alias syntax-highlighter).\n";
-    std::cout << "  install <lib>[@ref]              A library (raylib, sdl3, audio, tui, httplib, crypto, json, qrgen, opennn).\n";
+    std::cout << "  install <lib>[@ref] | <git URL>  A library from the index (raylib, sdl3, audio, tui, httplib, crypto, json, qrgen, opennn, ...).\n";
+    std::cout << "  submit [folder]                  Checks a library's ylib.json and prints the index pull request steps.\n";
     std::cout << "  install                          Inside a project: syncs ymm.json with the imports, installs dependencies.\n";
     std::cout << "  update [component...]            Updates everything installed (or the named ones), following stored branches.\n";
     std::cout << "  outdated | check                 Shows installed vs remote commit per component; changes nothing.\n";
@@ -1234,8 +1473,15 @@ int handleInstall(const std::vector<std::string>& args) {
         return ensureDeps(data, true) ? 0 : 1;
     }
 
-    std::string target = o.pos[0], libName = target, ref = o.branch;
+    std::string target = o.pos[0], libName = target, ref = o.branch, libUrl;
     size_t at = target.find('@');
+    if (looksLikeUrl(target)) { // a library that is not in the index: install straight from its git repository
+        libUrl = target;
+        libName = nameFromUrl(target);
+        if (!utils::isValidName(libName)) { utils::error("Cannot derive a library name from " + target); return 1; }
+        if (o.pos.size() > 1) { utils::error("Too many arguments. See 'yenv install --help'."); return 1; }
+        at = std::string::npos;
+    }
     if (at != std::string::npos) {
         libName = target.substr(0, at);
         std::string r = target.substr(at + 1);
@@ -1258,7 +1504,7 @@ int handleInstall(const std::vector<std::string>& args) {
         for (const auto& e : t) if (e != "vscode" && e != "nvim" && e != "emacs") { utils::error("Unknown editor: " + e + " (vscode, nvim, emacs)"); return 1; }
         return installEditors(ref, t) ? 0 : 1;
     }
-    if (!installLibrary(libName, ref)) return 1;
+    if (!installLibrary(libName, ref, libUrl)) return 1;
 
     // Record in ymm.json when inside a project
     if (fs::exists("ymm.json")) {
@@ -1279,7 +1525,119 @@ int handleInstall(const std::vector<std::string>& args) {
     return 0;
 }
 
+// ---------------------------------------------------------------- submit
+// git@github.com:me/x.git -> https://github.com/me/x ; https URLs lose a trailing .git
+static std::string publicUrl(std::string u) {
+    if (u.rfind("git@", 0) == 0) {
+        size_t c = u.find(':');
+        if (c != std::string::npos) u = "https://" + u.substr(4, c - 4) + "/" + u.substr(c + 1);
+    }
+    if (u.size() > 4 && u.compare(u.size() - 4, 4, ".git") == 0) u.resize(u.size() - 4);
+    return u;
+}
+
+// yenv submit [<library folder>]: checks a library before it goes into the index and prints the pull request steps.
+// Changes nothing and opens nothing: the pull request is made by the author.
+int handleSubmit(const std::vector<std::string>& args) {
+    if (wantsHelp("submit", args)) return 0;
+    std::string dir = ".";
+    for (const auto& a : args) {
+        if (!a.empty() && a[0] == '-') { utils::error("Unknown option: " + a); return 1; }
+        dir = a;
+    }
+    json man = readJsonFile(fs::path(dir) / "ylib.json");
+    if (!man.is_object()) { utils::error("No valid ylib.json in " + dir + ". A C++ library writes it: run a program that imports it with YMM_LIB_DESCRIBE=<folder>."); return 1; }
+    int bad = 0;
+    auto fail = [&](const std::string& m) { utils::error(m); bad++; };
+    auto lib = lowerStr(man.value("name", ""));
+    if (lib.empty() || !std::regex_match(lib, std::regex("^[a-z][a-z0-9_-]{0,63}$"))) fail("ylib.json: 'name' must give a library name of lower case letters, digits, '-' and '_' (it is lower-cased for the index)");
+    std::string version = man.value("version", ""), kind = man.value("kind", "");
+    for (const auto& p : manifestProblems(man, "", kind, "")) fail("ylib.json: " + p);
+    if (kind == "cpp") {
+        bool sigs = man.contains("functions") || man.contains("classes") || man.contains("signatures");
+        std::error_code ec;
+        if (!sigs && fs::is_directory(fs::path(dir) / "docs", ec))
+            for (const auto& e : fs::directory_iterator(fs::path(dir) / "docs", ec)) if (e.path().extension() == ".json") sigs = true;
+        if (!sigs) utils::warn("No signatures: ylib.json has no functions/classes/signatures and docs/ has no <module>.json. Strict programs cannot import the library. Regenerate with YMM_LIB_DESCRIBE.");
+        if (!fs::exists(fs::path(dir) / "CMakeLists.txt")) fail("a cpp library needs a CMakeLists.txt that builds liby-<name>");
+    } else if (kind == "ymm" && man.contains("entry") && man["entry"].is_string() && !fs::is_regular_file(fs::path(dir) / man["entry"].get<std::string>())) {
+        fail("the entry file " + man["entry"].get<std::string>() + " is not in " + dir);
+    }
+    int abi = man.value("abi", 1);
+    if (kind == "cpp" && toolchainAbi() && abi != toolchainAbi()) utils::warn("ylib.json says ABI " + std::to_string(abi) + ", the installed ymm is ABI " + std::to_string(toolchainAbi()) + ": rebuild and describe the library again.");
+
+    // git state: remote, tag, pushed
+    std::string out, remote, tag, commit;
+    if (!utils::captureArgs({"git", "-C", dir, "rev-parse", "--show-toplevel"}, out)) { fail(dir + " is not a git repository."); }
+    else {
+        if (!utils::captureArgs({"git", "-C", dir, "remote", "get-url", "origin"}, remote) || remote.empty()) fail("The repository has no 'origin' remote.");
+        remote = publicUrl(remote);
+        if (!remote.empty() && remote.rfind("https://", 0) != 0) utils::warn("The remote " + remote + " is not an https URL; the index only takes public https repositories.");
+        std::string status;
+        if (utils::captureArgs({"git", "-C", dir, "status", "--porcelain"}, status) && !status.empty()) utils::warn("The working tree has uncommitted changes; the index uses what is committed and tagged.");
+        for (const std::string& t : {"v" + version, version}) {
+            std::string c;
+            if (utils::captureArgs({"git", "-C", dir, "rev-parse", "-q", "--verify", "refs/tags/" + t + "^{commit}"}, c) && !c.empty()) { tag = t; commit = c; break; }
+        }
+        if (tag.empty()) fail("No tag v" + version + " (or " + version + ") in the repository. Tag the release: git tag v" + version + " && git push origin v" + version);
+        else {
+            std::string head;
+            utils::captureArgs({"git", "-C", dir, "rev-parse", "HEAD"}, head);
+            if (head != commit) utils::warn("Tag " + tag + " is not at HEAD; the index will point at the tagged commit " + commit.substr(0, 10) + ".");
+            std::string ls;
+            if (!utils::captureArgs({"git", "-C", dir, "ls-remote", "--tags", "origin", "refs/tags/" + tag}, ls) || ls.empty()) fail("Tag " + tag + " is not on the remote yet: git push origin " + tag);
+            else {
+                std::string cat;
+                if (ls.substr(0, 40) != commit) {
+                    utils::captureArgs({"git", "-C", dir, "ls-remote", "--tags", "origin", "refs/tags/" + tag + "^{}"}, cat);
+                    if (cat.substr(0, 40) != commit) fail("The remote tag " + tag + " is not the commit " + commit.substr(0, 10) + ": push the tag first.");
+                }
+            }
+        }
+    }
+    json existing = lib.empty() ? json() : indexEntry(lib);
+    if (existing.is_object()) {
+        if (existing.value("repo", "") != remote) utils::warn("The index lists " + lib + " at " + existing.value("repo", "") + ", not " + remote + ". Only its owner can change that.");
+        if (existing["versions"].contains(version)) {
+            if (existing["versions"][version].value("commit", "") == commit) utils::success("Version " + version + " is already in the index at this commit.");
+            else fail("Version " + version + " is already in the index at another commit. A published version is never changed: bump the version.");
+        }
+    }
+    if (bad) { utils::error(std::to_string(bad) + " problem(s); fix them and run 'yenv submit' again."); return 1; }
+
+    json vers = {{"tag", tag}, {"commit", commit}, {"abi", json::array({abi})}};
+    json entry = existing.is_object() ? existing : json{{"name", lib}, {"description", man.value("description", "FILL IN: one line")}, {"repo", remote}, {"kind", kind}, {"versions", json::object()}};
+    entry["versions"][version] = vers;
+    utils::success("ylib.json is valid: " + lib + " " + version + " (" + kind + ")");
+    std::cout << "\nlibs/" << lib << ".json for y-lib-index:\n" << entry.dump(2) << "\n\n";
+    std::cout << "To submit (nothing was opened for you):\n"
+              << "  1. fork https://github.com/phdgamer0/y-lib-index and clone your fork\n"
+              << "  2. write the JSON above to libs/" << lib << ".json" << (existing.is_object() ? " (the new version is added to the existing file)" : "") << "\n"
+              << "  3. python3 tools/validate.py --network libs/" << lib << ".json\n"
+              << "  4. commit, push, and open a pull request: gh pr create --repo phdgamer0/y-lib-index --title \"" << lib << " " << version << "\"\n"
+              << "The same check runs on the pull request.\n";
+    return 0;
+}
+
 // ---------------------------------------------------------------- update, outdated, list
+// Where a component's newest commit is: a library follows the URL it was installed from, and an index library
+// (installed without a version) the newest version of the index.
+static std::string remoteFor(const std::string& k, const std::string& branch) {
+    if (isLib(k)) {
+        json s = loadState();
+        json c = s["components"].contains(k) ? s["components"][k] : json::object();
+        if (c.value("index", false) && !c.value("pinned", false)) {
+            json e = indexEntry(k.substr(4));
+            if (e.is_object()) {
+                std::string v = newestVersion(e["versions"]);
+                if (!v.empty()) return e["versions"][v].value("commit", "");
+            }
+        }
+        if (c.contains("url") && c["url"].is_string()) return remoteHead(c["url"].get<std::string>(), branch);
+    }
+    return remoteHead(repoUrl(repoOf(k)), branch);
+}
+
 static std::string shortHash(const std::string& h) { return h.empty() ? "-" : h.substr(0, 10); }
 static std::string display(const std::string& key) { return isLib(key) ? key.substr(4) : key; }
 
@@ -1297,7 +1655,9 @@ static bool reinstall(const std::string& key) {
             for (auto& x : s["components"]["editors"]["targets"]) if (x.is_string()) t.push_back(x.get<std::string>());
         return installEditors(b, t);
     }
-    return installLibrary(key.substr(4), b);
+    json s = loadState();
+    bool tracking = s["components"][key].value("index", false) && !s["components"][key].value("pinned", false);
+    return installLibrary(key.substr(4), tracking ? std::string() : b);
 }
 
 int handleUpdate(const std::vector<std::string>& args) {
@@ -1318,7 +1678,7 @@ int handleUpdate(const std::vector<std::string>& args) {
     for (const auto& k : todo) {
         std::string b, c;
         installedInfo(k, b, c);
-        std::string remote = remoteHead(repoUrl(repoOf(k)), b);
+        std::string remote = remoteFor(k, b);
         // libraries were already rebuilt if ymm changed in this run; a new kit needs a rebuild too
         bool force = isLib(k) && kitChanged && !ymmChanged;
         if (remote.empty()) {
@@ -1347,7 +1707,7 @@ int handleOutdated(const std::vector<std::string>& args) {
     for (const auto& k : installedKeys()) {
         std::string b, c;
         installedInfo(k, b, c);
-        std::string remote = remoteHead(repoUrl(repoOf(k)), b);
+        std::string remote = remoteFor(k, b);
         const char* st = remote.empty() ? "unreachable" : (c.empty() ? "unknown" : (remote == c ? "up to date" : "OUTDATED"));
         std::printf("%-12s %-22s %-12s %-12s %s\n", display(k).c_str(), b.empty() ? "(default)" : b.c_str(),
                     shortHash(c).c_str(), shortHash(remote).c_str(), st);
@@ -1365,6 +1725,10 @@ int handleList(const std::vector<std::string>& args) {
         if (!installedInfo(k, b, c)) continue;
         if (k == "yenv" && !s["components"].contains("yenv") && c.empty()) continue; // never recorded
         std::string extra;
+        if (isLib(k) && s["components"].contains(k)) {
+            const json& c = s["components"][k];
+            extra = c.value("kind", "") + (c.value("version", "").empty() ? "" : " " + c.value("version", ""));
+        }
         if (k == "editors" && s["components"][k].contains("targets"))
             for (auto& t : s["components"][k]["targets"]) extra += (extra.empty() ? "" : ",") + t.get<std::string>();
         std::printf("%-12s %-22s %-12s %s\n", display(k).c_str(), b.empty() ? "(default)" : b.c_str(), shortHash(c).c_str(), extra.c_str());
@@ -1391,6 +1755,7 @@ int run(int argc, char** argv) {
         if (command == "init") return handleInit(args);
         if (command == "build") return handleBuild(args);
         if (command == "run") return handleRun(args);
+        if (command == "submit" || command == "publish") return handleSubmit(args);
         if (command == "update") return handleUpdate(args);
         if (command == "outdated" || command == "check") return handleOutdated(args);
         if (command == "list") return handleList(args);

@@ -108,7 +108,9 @@ yenv install toolchain [--branch b]   # ymm + kit + all libraries + lsp + editor
 yenv install ymm --branch feature-transpiler   # a non-stable language branch; --branch main goes back
 yenv install lsp                      # language server -> ~/.yenv/bin/ymm-lsp
 yenv install editors [vscode|nvim|emacs]...    # alias: syntax-highlighter; no names = every editor found
-yenv install json                     # a library (name@ref or --branch for a ref)
+yenv install json                     # a library of the index (name@version, name@tag or --branch for a ref)
+yenv install https://host/me/y-lib-x  # a library that is not in the index: its git URL
+yenv submit path/to/my-library        # checks ylib.json, tag and remote; prints the pull request steps for the index
 ```
 The branch of each component is stored in `~/.yenv/state.json` and followed by `yenv update`. Switching the
 language branch rebuilds every installed library against the new headers. Everything is built first; installed
@@ -116,6 +118,24 @@ files are replaced only when all builds succeeded, so a failed build leaves the 
 `yenv <command> --help` describes each command. Repositories come from one table in `src/cli.cpp`; set
 `YENV_REPO_BASE` (default `https://github.com/phdgamer0/`) and `YENV_REPO_MAP` (`ymm-lsp=ymmLSP,...`) to use other
 locations, `YENV_JOBS` to limit build parallelism.
+
+#### Libraries and the index
+
+`yenv install <name>` looks the name up in [y-lib-index](https://github.com/phdgamer0/y-lib-index) (cloned to
+`~/.yenv/index`; `YENV_INDEX_URL` replaces it) and takes the newest version, which `yenv update` keeps following
+(`name@version` pins). A name the index does not know is tried as the `y-lib-<name>` repository, a git URL is used as is.
+The library's `ylib.json` (name, version, kind, entry, ABI, dependencies, signatures) says what it is:
+
+- `kind: cpp`: built with the kit against the installed headers; its ABI (`YLANG_ABI_VERSION`) must be the installed
+  ymm's, else the install stops with a message. `liby-<name>.so`, `<module>.json` (signatures for the strict checker)
+  and `<module>.ylib.json` land in `~/.yenv/lib`.
+- `kind: ymm`: a pure y-- library, copied to `~/.yenv/lib/ymm/<name>/`; `import "<entry>"` finds it when the file is
+  not next to the program (ymm searches that folder after the working directory and the importing module's folder).
+- `dependencies` are installed first when missing.
+
+`yenv submit [folder]` (alias `publish`) validates the folder, needs a pushed release tag `v<version>`, prints the
+`libs/<name>.json` entry and the steps of the pull request; it opens nothing. `tests/index.sh <built y---lang>`
+checks all of this with a scratch HOME and file:// repositories.
 
 ### 5b. Project dependencies (automatic)
 Inside a project, `yenv run`, `yenv build` and `yenv install` (no arguments) first scan the project's `.ymm` files

@@ -12,6 +12,7 @@ namespace yenv {
         int handleInit(const std::vector<std::string>& args);
         int handleBuild(const std::vector<std::string>& args);
         int handleRun(const std::vector<std::string>& args);
+        int handleSubmit(const std::vector<std::string>& args);
         int handleUpdate(const std::vector<std::string>& args);
         int handleOutdated(const std::vector<std::string>& args);
         int handleList(const std::vector<std::string>& args);
