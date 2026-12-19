@@ -143,12 +143,11 @@ Inside a project, `yenv run`, `yenv build` and `yenv install` (no arguments) fir
 `import X`, `import a, b from X`, `import * from X`. Comments (`~ ...`, `` `...` ``) and strings do not count; `import "file.ymm"`,
 stdlib modules (Math, Os, Time, ...) and modules that are local `.ymm` files are ignored.
 
-| import | library |
-|---|---|
-| `Raylib` | raylib |
-| `SDL` | sdl3 |
-| `Audio` / `Tui` / `Json` / `Crypto` / `OpenNN` / `QRgen` / `Ncurses` | audio / tui / json / crypto / opennn / qrgen / ncurses |
-| `Http`, `Socket` | httplib |
+The module name is looked up in the library index (`~/.yenv/index`): a library named like the module in any case
+(`import Json` -> json, `import Tui` -> tui), or a library whose index entry lists the module in `modules`
+(`Http`, `Socket` -> httplib, `SDL` -> sdl3). Only when the index has no answer (not reachable, or the library is
+not in it) the built-in table is used: Raylib, SDL (sdl3), Audio, Tui, Json, Crypto, OpenNN, QRgen, Ncurses,
+Http and Socket (httplib).
 
 - A library that is imported but missing from `ymm.json` `dependencies` is added (a line says so); it is installed first
   if needed.

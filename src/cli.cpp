@@ -1069,12 +1069,49 @@ bool readProject(json& data, std::string& entry, std::string& name) {
 }
 
 // ---------------------------------------------------------------- project dependencies
-// Module name used in "import X" -> library name. Stdlib modules and local modules are not listed.
+// Module name used in "import X" -> library name. Used when the index has no answer (not reachable, or the library is
+// not in it yet). Stdlib modules and local modules are not listed.
 static const std::map<std::string, std::string> kModuleLib = {
     {"Raylib", "raylib"}, {"SDL", "sdl3"}, {"Audio", "audio"}, {"Tui", "tui"}, {"Json", "json"},
     {"Crypto", "crypto"}, {"Http", "httplib"}, {"Socket", "httplib"}, {"OpenNN", "opennn"},
     {"QRgen", "qrgen"}, {"Ncurses", "ncurses"},
 };
+// Modules the language has built in: never looked up in the index.
+static const std::set<std::string> kStdModules = {"Events", "FileStream", "Math", "Os", "Random", "Regex", "Serial", "System", "Time", "Vector"};
+
+// "import X" -> the library that provides module X, through the index: an entry named like the module (any case), or an entry
+// whose `modules` list has it (`Http`, `Socket` -> httplib, `SDL` -> sdl3). "" when the index does not know it.
+static std::string indexLibOfModule(const std::string& mod) {
+    static std::map<std::string, std::string> table;
+    static bool built = false;
+    if (!built) {
+        built = true;
+        if (syncIndex()) {
+            std::error_code ec;
+            for (const auto& e : fs::directory_iterator(indexDir() + "/libs", ec)) {
+                if (e.path().extension() != ".json") continue;
+                json j = readJsonFile(e.path());
+                std::string name = e.path().stem().string();
+                if (!j.is_object() || !j.contains("versions")) continue;
+                table.emplace(lowerStr(name), name);
+                if (j.contains("modules") && j["modules"].is_array())
+                    for (auto& m : j["modules"]) if (m.is_string()) table[m.get<std::string>()] = name;
+            }
+        }
+    }
+    auto exact = table.find(mod);
+    if (exact != table.end()) return exact->second;
+    auto lower = table.find(lowerStr(mod));
+    return lower == table.end() ? "" : lower->second;
+}
+
+static std::string libOfModule(const std::string& mod) {
+    if (kStdModules.count(mod)) return "";
+    std::string viaIndex = indexLibOfModule(mod);
+    if (!viaIndex.empty()) return viaIndex;
+    auto m = kModuleLib.find(mod);
+    return m == kModuleLib.end() ? "" : m->second;
+}
 
 // Source text without comments (~ line, ` block `) and with string contents blanked.
 static std::string stripSource(const std::string& t) {
@@ -1110,8 +1147,9 @@ static std::set<std::string> scanImportedLibs() {
         std::string src = stripSource(ss.str());
         for (std::sregex_iterator it(src.begin(), src.end(), re), end; it != end; ++it) {
             std::string mod = (*it)[1];
-            auto m = kModuleLib.find(mod);
-            if (m != kModuleLib.end() && !localMods.count(mod)) libs.insert(m->second);
+            if (localMods.count(mod)) continue;
+            std::string lib = libOfModule(mod);
+            if (!lib.empty()) libs.insert(lib);
         }
     }
     return libs;
@@ -1608,6 +1646,13 @@ int handleSubmit(const std::vector<std::string>& args) {
     json vers = {{"tag", tag}, {"commit", commit}, {"abi", json::array({abi})}};
     json entry = existing.is_object() ? existing : json{{"name", lib}, {"description", man.value("description", "FILL IN: one line")}, {"repo", remote}, {"kind", kind}, {"versions", json::object()}};
     entry["versions"][version] = vers;
+    if (!entry.contains("modules")) { // module names that are not the library name in another case
+        json mods = json::array();
+        if (man.contains("modules") && man["modules"].is_array()) for (auto& m : man["modules"]) mods.push_back(m.value("module", ""));
+        else if (man.contains("module") && man["module"].is_string()) mods.push_back(man["module"].get<std::string>());
+        bool plain = mods.size() == 1 && lowerStr(mods[0].get<std::string>()) == lib;
+        if (!mods.empty() && !plain) entry["modules"] = mods;
+    }
     utils::success("ylib.json is valid: " + lib + " " + version + " (" + kind + ")");
     std::cout << "\nlibs/" << lib << ".json for y-lib-index:\n" << entry.dump(2) << "\n\n";
     std::cout << "To submit (nothing was opened for you):\n"

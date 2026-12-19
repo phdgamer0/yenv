@@ -117,6 +117,15 @@ git commit -qam "mathx 0.2.0"; cd "$T/proj"
 "$YENV" update mathx > "$T/up.log" 2>&1; has "$HOME/.yenv/lib/ymm/mathx/mathx.ymm" quad && ok "update installed mathx 0.2.0" || { bad "update"; cat "$T/up.log" | tail; }
 "$YENV" install mathx@0.1.0 > /dev/null 2>&1; has "$HOME/.yenv/lib/ymm/mathx/mathx.ymm" quad && bad "pinned older version" || ok "install mathx@0.1.0 pins the old version"
 
+echo "== import scan resolves modules through the index"
+cd "$T/remotes/y-lib-index"; python3 -c "import json; f='libs/mathx.json'; e=json.load(open(f)); e['modules']=['Tripler']; json.dump(e, open(f,'w'), indent=2)"; git commit -qam "mathx modules"; cd "$T/proj"
+rm -rf scan && mkdir -p scan/src && cd scan
+printf '{"project": {"name": "scan", "version": "0.1.0", "entry_point": "src/main.ymm"}, "dependencies": {}}\n' > ymm.json
+printf 'import Math\nimport Tripler\ndefine function main() -> None: { println(1) }\n' > src/main.ymm
+"$YENV" install > "$T/scan.log" 2>&1
+python3 -c "import json; d=json.load(open('ymm.json'))['dependencies']; assert 'mathx' in d and 'math' not in d, d" && ok "import Tripler -> mathx (from the index's modules list), Math is not a library" || { bad "import scan through the index"; cat "$T/scan.log" | tail; }
+cd "$T/proj"
+
 echo "== submit"
 "$YENV" submit "$T/remotes/y-lib-mathx" > "$T/sub.log" 2>&1; has "$T/sub.log" "already in the index" && ok "submit: version already in the index" || { bad "submit known version"; cat "$T/sub.log"; }
 cd "$T/remotes/y-lib-mathx"; sed -i 's/0.2.0/0.3.0/' ylib.json; git commit -qam v3; cd "$T/proj"
