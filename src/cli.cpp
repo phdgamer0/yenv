@@ -495,6 +495,9 @@ static bool findYmmBuild(const std::string& tc, FileList& out) {
         bool shared = ext == ".so" || ext == ".dylib" || ext == ".dll" || f.find(".so.") != std::string::npos;
         if (shared && (f.rfind("libylang_core", 0) == 0 || f.rfind("ylang_core", 0) == 0)) out.push_back({e.path(), bin / f});
     }
+    // `ymm strictify` looks for strictify.ymm next to ymm (Yenv installs only the binary otherwise)
+    fs::path strictify = tc + "/tools/strictify/strictify.ymm";
+    if (fs::exists(strictify)) out.push_back({strictify, bin / "strictify.ymm"});
     return true;
 }
 
