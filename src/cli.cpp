@@ -786,10 +786,18 @@ static std::array<long, 3> semver(const std::string& v) {
     return r;
 }
 
+static int toolchainAbi();
+// the newest version that does not need a newer ymm than the installed one (no abi.hpp: a ymm from before the ABI number); the newest of all when every version does
 static std::string newestVersion(const json& versions) {
-    std::string best;
-    for (auto& [v, d] : versions.items()) if (best.empty() || semver(v) > semver(best)) best = v;
-    return best;
+    const int have = std::max(1, toolchainAbi());
+    std::string best, fits;
+    for (auto& [v, d] : versions.items()) {
+        if (best.empty() || semver(v) > semver(best)) best = v;
+        int low = 0;
+        if (d.contains("abi") && d["abi"].is_array()) for (auto& a : d["abi"]) if (a.is_number_integer()) low = low ? std::min(low, a.get<int>()) : a.get<int>();
+        if (low <= have && (fits.empty() || semver(v) > semver(fits))) fits = v;
+    }
+    return fits.empty() ? best : fits;
 }
 
 // "*", "", "x.y.z", ">=x.y.z", "^x.y.z": other forms are accepted
@@ -932,9 +940,13 @@ bool installLibrary(const std::string& name, const std::string& refIn, const std
         if (have && !ok.empty() && std::find(ok.begin(), ok.end(), have) == ok.end()) {
             std::string list;
             for (int a : ok) list += (list.empty() ? "" : ", ") + std::to_string(a);
-            utils::error(name + (version.empty() ? "" : " " + version) + " is made for ymm ABI " + list + ", the installed ymm is ABI " + std::to_string(have) + ".");
-            utils::info("Update the library (yenv install " + name + ") or the language (yenv update ymm), whichever is behind.");
-            return false;
+            // the library is compiled here, against the installed headers: a list that ends below the installed ABI only says that nobody has tried it yet
+            if (*std::max_element(ok.begin(), ok.end()) < have) utils::warn(name + (version.empty() ? "" : " " + version) + " was last tried with ymm ABI " + list + ", the installed ymm is ABI " + std::to_string(have) + ": building it anyway.");
+            else {
+                utils::error(name + (version.empty() ? "" : " " + version) + " is made for ymm ABI " + list + ", the installed ymm is ABI " + std::to_string(have) + ".");
+                utils::info("Update the library (yenv install " + name + ") or the language (yenv update ymm), whichever is behind.");
+                return false;
+            }
         }
     }
     if (man.contains("dependencies") && man["dependencies"].is_object() && depth < 5)

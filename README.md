@@ -126,8 +126,8 @@ locations, `YENV_JOBS` to limit build parallelism.
 (`name@version` pins). A name the index does not know is tried as the `y-lib-<name>` repository, a git URL is used as is.
 The library's `ylib.json` (name, version, kind, entry, ABI, dependencies, signatures) says what it is:
 
-- `kind: cpp`: built with the kit against the installed headers; its ABI (`YLANG_ABI_VERSION`) must be the installed
-  ymm's, else the install stops with a message. `liby-<name>.so`, `<module>.json` (signatures for the strict checker)
+- `kind: cpp`: built with the kit against the installed headers; a library made for an
+  older ABI (`YLANG_ABI_VERSION`) than the installed ymm's is built with a warning, one that needs a newer ymm is refused. `liby-<name>.so`, `<module>.json` (signatures for the strict checker)
   and `<module>.ylib.json` land in `~/.yenv/lib`.
 - `kind: ymm`: a pure y-- library, copied to `~/.yenv/lib/ymm/<name>/`; `import "<entry>"` finds it when the file is
   not next to the program (ymm searches that folder after the working directory and the importing module's folder).
