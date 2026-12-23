@@ -269,8 +269,8 @@ static const std::map<std::string, SysPkgs> kSysPkgs = {
                    "libxkbcommon-devel", "wayland-devel", "wayland-protocols-devel", "Mesa-libEGL-devel", "Mesa-libGL-devel", "alsa-devel",
                    "libpulse-devel", "libudev-devel", "dbus-1-devel"}, {}}},
     {"lib:crypto", {{"libssl-dev"}, {"openssl-devel"}, {"openssl"}, {"libopenssl-devel"}, {"openssl@3"}}},
-    {"lib:httplib", {{"libssl-dev", "zlib1g-dev", "libbrotli-dev", "libzstd-dev"}, {"openssl-devel", "zlib-devel", "brotli-devel", "libzstd-devel"},
-                     {"openssl", "zlib", "brotli", "zstd"}, {"libopenssl-devel", "zlib-devel", "libbrotli-devel", "libzstd-devel"}, {"openssl@3"}}},
+    // Boost is not here: its headers come from the library's own "header_deps" (below), which needs no root and no package manager
+    {"lib:httplib", {{"libssl-dev", "zlib1g-dev"}, {"openssl-devel", "zlib-devel"}, {"openssl", "zlib"}, {"libopenssl-devel", "zlib-devel"}, {"openssl@3"}}},
 };
 
 static bool onPath(const std::string& prog);
@@ -440,6 +440,130 @@ static bool ensureSystemPackages(std::vector<std::string> keys) {
 #endif
 }
 
+
+static json readJsonFile(const fs::path& p);
+// ---------------------------------------------------------------- header-only dependencies
+// A library's ylib.json may list "header_deps": header-only libraries (Boost for httplib) that it needs and that no
+// package manager call should have to provide. Each entry:
+//   {"name": "boost", "version_file": "boost/version.hpp", "version_macro": "BOOST_VERSION", "min": "1.83.0",
+//    "env": "BOOST_ROOT", "url": "https://...tar.bz2", "sha256": "<64 hex>", "pin": "1.92.0",
+//    "member": "boost_1_92_0/boost", "root": "boost_1_92_0", "cmake_var": "YHTTP_BOOST_ROOT"}
+// A system copy that is new enough is used (BOOST_ROOT, /usr/include, /usr/local/include, brew's, MacPorts', C:/local/boost_*, C:/Boost);
+// otherwise the pinned archive is downloaded (https or file), its SHA-256 is checked, and only `member` is unpacked into
+// ~/.yenv/deps/<name>-<pin>/. The same version rule (min) is in the library's CMake, so a build outside yenv checks the same.
+// The version macro has the form major*100000 + minor*100 + patch (Boost's).
+static bool versionLess(const std::string& a, const std::string& b) {
+    auto parts = [](const std::string& v) {
+        std::vector<long> r;
+        std::stringstream ss(v);
+        std::string t;
+        while (std::getline(ss, t, '.')) r.push_back(atol(t.c_str()));
+        r.resize(3, 0);
+        return r;
+    };
+    return parts(a) < parts(b);
+}
+static std::string headerVersion(const std::string& root, const json& d) {
+    std::ifstream f(root + "/" + d.value("version_file", ""));
+    std::string line, macro = d.value("version_macro", "");
+    while (f && std::getline(f, line)) {
+        std::string key = "#define " + macro + " ";
+        if (line.compare(0, key.size(), key) == 0) {
+            long n = atol(line.c_str() + key.size());
+            return std::to_string(n / 100000) + "." + std::to_string(n / 100 % 1000) + "." + std::to_string(n % 100);
+        }
+    }
+    return "";
+}
+static std::string sha256Of(const std::string& file) {
+    std::string out;
+    Argv a;
+#ifdef _WIN32
+    a = {"certutil", "-hashfile", file, "SHA256"};
+#elif defined(__APPLE__)
+    a = {"shasum", "-a", "256", file};
+#else
+    a = {"sha256sum", file};
+#endif
+    if (!utils::captureArgs(a, out)) return "";
+    // sha256sum / shasum: "<hash>  <file>"; certutil: a line with the 64 digits after a header line. The first word of 64 hex digits is it.
+    std::stringstream ss(out);
+    std::string w;
+    while (ss >> w) {
+        if (w.size() != 64) continue;
+        bool hex = true;
+        for (char c : w) hex = hex && isxdigit((unsigned char)c);
+        if (hex) { for (char& c : w) c = (char)tolower((unsigned char)c); return w; }
+    }
+    return "";
+}
+// The folder that holds `version_file` for this dependency, installed on demand; "" on failure. Sets cmakeArg to -D<var>=<folder>.
+static std::string ensureHeaderDep(const json& d, std::string& cmakeArg) {
+    std::string name = d.value("name", ""), min = d.value("min", "0"), pin = d.value("pin", ""), vf = d.value("version_file", "");
+    if (name.empty() || vf.empty()) { utils::error("A header_deps entry of ylib.json needs name and version_file."); return ""; }
+    auto good = [&](const std::string& root) {
+        std::string v = headerVersion(root, d);
+        return !v.empty() && !versionLess(v, min);
+    };
+    std::vector<std::string> roots;
+    if (d.contains("env")) if (const char* e = getenv(d["env"].get<std::string>().c_str())) roots.push_back(e);
+    for (const char* r : {"/usr/include", "/usr/local/include", "/opt/homebrew/include", "/opt/local/include", "C:/Boost", "C:/Boost/include"}) roots.push_back(r);
+#ifdef _WIN32
+    std::error_code ec;
+    for (auto& e : fs::directory_iterator("C:/local", ec))
+        if (e.path().filename().string().rfind("boost_", 0) == 0) roots.push_back(e.path().string());
+#endif
+    for (const auto& r : roots)
+        if (!r.empty() && good(r)) {
+            utils::info(name + " " + headerVersion(r, d) + " found in " + r);
+            if (d.contains("cmake_var")) cmakeArg = "-D" + d["cmake_var"].get<std::string>() + "=" + r;
+            return r;
+        }
+    std::string url = d.value("url", ""), sha = d.value("sha256", ""), member = d.value("member", ""), root = d.value("root", "");
+    if (url.empty() || sha.size() != 64 || member.empty() || pin.empty()) {
+        utils::error(name + " " + min + " or newer is needed (headers only) and no copy was found; set " + d.value("env", "its root variable") + " to one.");
+        return "";
+    }
+    bool https = url.rfind("https://", 0) == 0, file = url.rfind("file://", 0) == 0;
+    if (!https && !file) { utils::error("header_deps url must be https:// or file://"); return ""; }
+    std::string base = G() + "/deps/" + name + "-" + pin, top = root.empty() ? base : base + "/" + root;
+    if (fs::exists(top + "/" + vf) && good(top)) {
+        if (d.contains("cmake_var")) cmakeArg = "-D" + d["cmake_var"].get<std::string>() + "=" + top;
+        return top;
+    }
+    utils::header("Downloading " + name + " " + pin + " (only its headers are kept; checked against SHA-256 " + sha.substr(0, 12) + "...)");
+    std::error_code ec;
+    fs::remove_all(base, ec);
+    fs::create_directories(base, ec);
+    std::string arch = base + "/download.tmp";
+    if (!utils::execArgs({"curl", "-fL", "--proto", https ? "=https" : "=file", "--retry", "2", "-o", arch, url})) {
+        utils::error("Download failed: " + url);
+        return "";
+    }
+    std::string got = sha256Of(arch);
+    if (got != sha) {
+        fs::remove(arch, ec);
+        utils::error("The checksum of the " + name + " archive is wrong (got " + (got.empty() ? "none" : got) + ", wanted " + sha + "); not used.");
+        return "";
+    }
+    bool ok = utils::execArgs({"tar", "-xf", arch, "-C", base, member});
+    fs::remove(arch, ec);
+    if (!ok || !good(top)) { utils::error("Cannot unpack " + name + " (needs a tar that reads bzip2)."); fs::remove_all(base, ec); return ""; }
+    if (d.contains("cmake_var")) cmakeArg = "-D" + d["cmake_var"].get<std::string>() + "=" + top;
+    return top;
+}
+// every header dependency of the library in `dir` (its ylib.json); adds the cmake arguments
+static bool ensureHeaderDeps(const std::string& dir, Argv& cfg) {
+    json m = readJsonFile(dir + "/ylib.json");
+    if (!m.is_object() || !m.contains("header_deps") || !m["header_deps"].is_array()) return true;
+    for (const auto& d : m["header_deps"]) {
+        std::string arg;
+        if (ensureHeaderDep(d, arg).empty()) return false;
+        if (!arg.empty()) cfg.push_back(arg);
+    }
+    return true;
+}
+
 static bool cmakeBuild(const std::string& dir, const Argv& extra = {}) {
     utils::info("Configuring CMake...");
     Argv cfg = {"cmake", "-S", dir, "-B", dir + "/build", "-DCMAKE_BUILD_TYPE=Release"};
@@ -518,6 +642,7 @@ static bool buildLib(const std::string& name, const std::string& ref, bool fetch
     if (fetch && !syncRepo(dir, repoUrl(repoOf("lib:" + name)), ref)) return false;
     if (!fs::exists(dir + "/CMakeLists.txt")) { utils::error("No library sources in " + dir); return false; }
     Argv cfg = {"-DYLANG_DIR=" + tc, "-DYLIB_KIT_DIR=" + srcDir("kit")};
+    if (!ensureHeaderDeps(dir, cfg)) return false;
 #ifdef _WIN32
     std::string ssl = opensslRoot(); // an incomplete OpenSSL folder may come first in CMake's own search
     if (!ssl.empty()) cfg.push_back("-DOPENSSL_ROOT_DIR=" + ssl);
