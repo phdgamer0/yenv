@@ -93,6 +93,7 @@ Yenv automatically routes outputs to the `build/` folder.
 - **`yenv build dev`**: Compiles your project into a human-readable bytecode format (`build/main.yb`).
 - **`yenv build release`**: Compiles your project into an optimized bytecode format (`build/main.ymc`).
 - **`yenv build native`**: Compiles your project into an executable (`build/<project name>`). It needs a C++ compiler, and the program loads the language core and the imported libraries from `~/.yenv`, so it runs on this machine only.
+- **`yenv export`** (or `yenv build native --static`): The same executable with the core and the libraries linked in, to copy to machines without y--. On Linux it needs no shared library at all, unless the project uses `Events`, `extern` blocks or a window/sound library (`raylib`, `sdl3`, `audio`); then Yenv prints what the other machine must have. The first export takes minutes: it compiles the core, and OpenSSL when a library needs it.
 
 *You can append any extra flags (e.g., `yenv build dev --my-custom-flag`) and they will be passed straight to the compiler.*
 

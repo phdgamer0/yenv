@@ -1513,6 +1513,15 @@ int handleBuild(const std::vector<std::string>& args_in) {
     return 0;
 }
 
+// One file for other machines: the native build with the language core and the libraries linked in
+static int handleExport(const std::vector<std::string>& args_in) {
+    if (!args_in.empty() && wantsHelp("export", {args_in[0]})) return 0;
+    std::vector<std::string> args = {"native"};
+    args.insert(args.end(), args_in.begin(), args_in.end());
+    args.push_back("--static");
+    return handleBuild(args);
+}
+
 int handleRun(const std::vector<std::string>& args_in) {
     if (!args_in.empty() && wantsHelp("run", {args_in[0]})) return 0;
     std::vector<std::string> args = args_in;
@@ -1633,7 +1642,15 @@ static const char* kHelp[][2] = {
 "  dev       readable bytecode, build/<entry>.yb\n"
 "  release   bytecode, build/<entry>.ymc\n"
 "  native    an executable, build/<project name>. Needs a C++ compiler. The program\n"
-"            loads the language core (and the libraries it imports) from ~/.yenv, so it runs on this machine only."},
+"            loads the language core (and the libraries it imports) from ~/.yenv, so it runs on this machine only.\n"
+"            With --static they are linked in, see 'yenv export --help'."},
+{"export",
+"Usage: yenv export [path]   (the same as: yenv build native --static)\n"
+"\n"
+"Builds build/<project name>, one executable with the language core and the imported libraries linked in, to copy\n"
+"to machines without y--. On Linux such a program needs no shared library at all, unless it uses Events, extern\n"
+"blocks or a library that opens windows or sound (raylib, sdl3, audio); then the last line names what the other\n"
+"machine must have. The first export compiles the core (and OpenSSL, if a library uses it) and takes minutes."},
 {"run",
 "Usage: yenv run [dev|release|native] [path] [program args...]\n"
 "\n"
@@ -1660,6 +1677,7 @@ void printHelp() {
     std::cout << "  init <name>                      Initializes a new Ymm project.\n";
     std::cout << "  delete <folder>                  Deletes a project (asks for its name first).\n";
     std::cout << "  build [mode]                     Builds the project (modes: dev, release, native = an executable).\n";
+    std::cout << "  export                           Builds one executable that runs on machines without y--.\n";
     std::cout << "  run [mode]                       Runs the project (modes: default, dev, release, native).\n";
     std::cout << "  help [command]                   Shows help.\n";
 }
@@ -2197,6 +2215,7 @@ int run(int argc, char** argv) {
         if (command == "delete") return handleDelete(args);
         if (command == "init") return handleInit(args);
         if (command == "build") return handleBuild(args);
+        if (command == "export") return handleExport(args);
         if (command == "run") return handleRun(args);
         if (command == "submit" || command == "publish") return handleSubmit(args);
         if (command == "update") return handleUpdate(args);
