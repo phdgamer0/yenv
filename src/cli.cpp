@@ -508,8 +508,8 @@ static std::string ensureHeaderDep(const json& d, std::string& cmakeArg) {
     std::vector<std::string> roots;
     if (d.contains("env")) if (const char* e = getenv(d["env"].get<std::string>().c_str())) roots.push_back(e);
     for (const char* r : {"/usr/include", "/usr/local/include", "/opt/homebrew/include", "/opt/local/include", "C:/Boost", "C:/Boost/include"}) roots.push_back(r);
-#ifdef _WIN32
     std::error_code ec;
+#ifdef _WIN32
     for (auto& e : fs::directory_iterator("C:/local", ec))
         if (e.path().filename().string().rfind("boost_", 0) == 0) roots.push_back(e.path().string());
 #endif
@@ -532,7 +532,6 @@ static std::string ensureHeaderDep(const json& d, std::string& cmakeArg) {
         return top;
     }
     utils::header("Downloading " + name + " " + pin + " (only its headers are kept; checked against SHA-256 " + sha.substr(0, 12) + "...)");
-    std::error_code ec;
     fs::remove_all(base, ec);
     fs::create_directories(base, ec);
     std::string arch = base + "/download.tmp";

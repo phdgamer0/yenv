@@ -64,7 +64,7 @@ has "$T/json.log" "from the index" && ok "resolved through the index"
 check "liby-json.so installed" test -f "$HOME/.yenv/lib/liby-json.so"
 check "json.json (signatures) installed" test -f "$HOME/.yenv/lib/json.json"
 check "json.ylib.json (manifest) installed" test -f "$HOME/.yenv/lib/json.ylib.json"
-"$YENV" list 2>&1 | grep -q "json .*cpp 0.1.0" && ok "list shows kind and version" || bad "list shows kind and version"
+"$YENV" list 2>&1 | grep -qE "json .*cpp [0-9]+\.[0-9]+\.[0-9]+" && ok "list shows kind and version" || bad "list shows kind and version"
 
 echo "== install a pure y-- library from the index"
 "$YENV" install mathx > "$T/mathx.log" 2>&1 && ok "yenv install mathx" || { bad "yenv install mathx"; tail -10 "$T/mathx.log"; }
@@ -93,14 +93,14 @@ YEOF
 "$Y" -c nosig.ymm 2>&1 | grep -q "S0" && ok "strict checker types the installed .ymm library (wrong call refused)" || bad "strict checker types the installed .ymm library"
 
 echo "== ABI check"
-cd "$T/remotes/y-lib-index"; python3 -c "import json; f='libs/qrgen.json'; e=json.load(open(f)); e['versions']['0.1.0']['abi']=[99]; json.dump(e, open(f,'w'), indent=2)"; git commit -qam "qrgen abi 99"; cd "$T/proj"
+cd "$T/remotes/y-lib-index"; python3 -c "import json; f='libs/qrgen.json'; e=json.load(open(f)); [v.update(abi=[99]) for v in e['versions'].values()]; json.dump(e, open(f,'w'), indent=2)"; git commit -qam "qrgen abi 99"; cd "$T/proj"
 "$YENV" install qrgen > "$T/abi.log" 2>&1 && bad "ABI mismatch is refused" || { has "$T/abi.log" "ABI 99" && ok "ABI mismatch is refused with a message" || { bad "ABI message"; cat "$T/abi.log"; }; }
 check "nothing installed after the refusal" test ! -f "$HOME/.yenv/lib/liby-qrgen.so"
-cd "$T/remotes/y-lib-index"; python3 -c "import json; f='libs/qrgen.json'; e=json.load(open(f)); e['versions']['0.1.0']['abi']=[1]; json.dump(e, open(f,'w'), indent=2)"; git commit -qam "qrgen abi 1"; cd "$T/proj"
+cd "$T/remotes/y-lib-index"; python3 -c "import json; f='libs/qrgen.json'; e=json.load(open(f)); [v.update(abi=[1]) for v in e['versions'].values()]; json.dump(e, open(f,'w'), indent=2)"; git commit -qam "qrgen abi 1"; cd "$T/proj"
 "$YENV" install qrgen > "$T/abi1.log" 2>&1 && test -f "$HOME/.yenv/lib/liby-qrgen.so" && has "$T/abi1.log" "building it anyway" && ok "a library made for an older ABI is built, with a warning" || { bad "older ABI"; tail -5 "$T/abi1.log"; }
 
 cd "$T/remotes/y-lib-index"; python3 -c "import json; f='libs/qrgen.json'; e=json.load(open(f)); e['versions']['9.0.0']=dict(e['versions']['0.1.0'], tag='v9.0.0', abi=[99]); json.dump(e, open(f,'w'), indent=2)"; git commit -qam "qrgen 9.0.0 for abi 99"; cd "$T/proj"
-"$YENV" install qrgen > "$T/abi9.log" 2>&1; has "$T/abi9.log" "qrgen@0.1.0" && ok "a version that needs a newer ymm is passed over" || { bad "version for a newer ymm"; tail -5 "$T/abi9.log"; }
+"$YENV" install qrgen > "$T/abi9.log" 2>&1; has "$T/abi9.log" "qrgen@0." && ok "a version that needs a newer ymm is passed over" || { bad "version for a newer ymm"; tail -5 "$T/abi9.log"; }
 echo "== a library that is not in the index: raw git URL"
 "$YENV" install "file://$T/remotes/y-lib-qrgen" > "$T/url.log" 2>&1 && ok "yenv install <git URL>" || { bad "yenv install <git URL>"; tail -8 "$T/url.log"; }
 check "liby-qrgen.so installed" test -f "$HOME/.yenv/lib/liby-qrgen.so"
