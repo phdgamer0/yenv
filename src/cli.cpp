@@ -624,6 +624,38 @@ static bool findYmmBuild(const std::string& tc, FileList& out) {
     return true;
 }
 
+// What the build of a C++ library in `dir` puts into ~/.yenv/lib, as (from, to); returns the number of modules found.
+static int builtFiles(const std::string& dir, FileList& out) {
+    // install whatever module the repo builds (repo name and module name can differ, e.g. y-lib-httplib -> liby-http)
+#ifdef _WIN32
+    const std::string prefix = "y-", altPrefix = "liby-", suffix = ".dll";
+#elif defined(__APPLE__)
+    const std::string prefix = "liby-", altPrefix = "liby-", suffix = ".dylib";
+#else
+    const std::string prefix = "liby-", altPrefix = "liby-", suffix = ".so";
+#endif
+    fs::path outLib = G() + "/lib";
+    int found = 0;
+    for (const std::string& d : {dir + "/build", dir + "/build/Release"}) {
+        std::error_code ec;
+        if (!fs::is_directory(d, ec)) continue;
+        for (const auto& entry : fs::directory_iterator(d, ec)) {
+            std::string fname = entry.path().filename().string();
+            const std::string* p = fname.rfind(prefix, 0) == 0 ? &prefix : (fname.rfind(altPrefix, 0) == 0 ? &altPrefix : nullptr);
+            if (!p || fname.size() <= p->size() + suffix.size() || fname.compare(fname.size() - suffix.size(), suffix.size(), suffix) != 0) continue;
+            std::string module = fname.substr(p->size(), fname.size() - p->size() - suffix.size());
+            std::transform(module.begin(), module.end(), module.begin(), [](unsigned char ch) { return std::tolower(ch); });
+            out.push_back({entry.path(), outLib / (prefix + module + suffix)});
+            found++;
+        }
+    }
+    std::error_code ec;
+    if (fs::is_directory(dir + "/docs", ec))
+        for (const auto& e : fs::directory_iterator(dir + "/docs", ec))
+            if (e.path().extension() == ".json") out.push_back({e.path(), outLib / e.path().filename()});
+    return found;
+}
+
 // Builds library <name> against the installed toolchain headers and the kit. fetch=false rebuilds the current checkout.
 static bool installKit(const std::string& ref);
 static bool buildLib(const std::string& name, const std::string& ref, bool fetch, FileList& out, std::string& commit) {
@@ -653,34 +685,7 @@ static bool buildLib(const std::string& name, const std::string& ref, bool fetch
     if (!cmakeBuild(dir, cfg)) return false;
     commit = headHash(dir);
 
-    // install whatever module the repo builds (repo name and module name can differ, e.g. y-lib-httplib -> liby-http)
-#ifdef _WIN32
-    const std::string prefix = "y-", altPrefix = "liby-", suffix = ".dll";
-#elif defined(__APPLE__)
-    const std::string prefix = "liby-", altPrefix = "liby-", suffix = ".dylib";
-#else
-    const std::string prefix = "liby-", altPrefix = "liby-", suffix = ".so";
-#endif
-    fs::path outLib = G() + "/lib";
-    int found = 0;
-    for (const std::string& d : {dir + "/build", dir + "/build/Release"}) {
-        std::error_code ec;
-        if (!fs::is_directory(d, ec)) continue;
-        for (const auto& entry : fs::directory_iterator(d, ec)) {
-            std::string fname = entry.path().filename().string();
-            const std::string* p = fname.rfind(prefix, 0) == 0 ? &prefix : (fname.rfind(altPrefix, 0) == 0 ? &altPrefix : nullptr);
-            if (!p || fname.size() <= p->size() + suffix.size() || fname.compare(fname.size() - suffix.size(), suffix.size(), suffix) != 0) continue;
-            std::string module = fname.substr(p->size(), fname.size() - p->size() - suffix.size());
-            std::transform(module.begin(), module.end(), module.begin(), [](unsigned char ch) { return std::tolower(ch); });
-            out.push_back({entry.path(), outLib / (prefix + module + suffix)});
-            found++;
-        }
-    }
-    if (!found) { utils::error("Could not find compiled shared library for " + name); return false; }
-    std::error_code ec;
-    if (fs::is_directory(dir + "/docs", ec))
-        for (const auto& e : fs::directory_iterator(dir + "/docs", ec))
-            if (e.path().extension() == ".json") out.push_back({e.path(), outLib / e.path().filename()});
+    if (!builtFiles(dir, out)) { utils::error("Could not find compiled shared library for " + name); return false; }
     return true;
 }
 
@@ -882,6 +887,25 @@ static bool placeYmmLibrary(const std::string& name, const std::string& src, con
     return true;
 }
 
+// Adds the manifest files of a C++ library to `files` (which already holds what builtFiles found).
+static void manifestFiles(const std::string& name, const std::string& src, const json& man, FileList& files) {
+    // the manifest next to the library: <module>.ylib.json (the strict checker's third candidate), and <Module>.json when
+    // the manifest carries the signatures itself and no docs/*.json provides them
+    fs::path outLib = G() + "/lib";
+    std::vector<std::string> modules;
+    if (man.contains("modules") && man["modules"].is_array()) for (auto& m : man["modules"]) modules.push_back(m.value("module", ""));
+    else modules.push_back(man.value("module", man.value("name", name)));
+    bool carries = man.contains("functions") || man.contains("classes") || man.contains("signatures");
+    for (const auto& mod : modules) {
+        if (mod.empty() || !utils::isValidName(mod)) continue;
+        files.push_back({fs::path(src) / "ylib.json", outLib / (lowerStr(mod) + ".ylib.json")});
+        bool provided = false;
+        for (const auto& f : files) if (lowerStr(f.second.filename().string()) == lowerStr(mod) + ".json") provided = true;
+        if (carries && !provided && modules.size() == 1) files.push_back({fs::path(src) / "ylib.json", outLib / (mod + ".json")});
+    }
+    if (!fs::exists(fs::path(src) / "ylib.json")) files.erase(std::remove_if(files.begin(), files.end(), [](const std::pair<fs::path, fs::path>& f) { return f.first.filename() == "ylib.json"; }), files.end());
+}
+
 static bool libInstalled(const std::string& name);
 
 // name: the library name (or the name derived from a URL); urlIn: a git URL to install from (skips the index).
@@ -972,21 +996,7 @@ bool installLibrary(const std::string& name, const std::string& refIn, const std
     }
     FileList files;
     if (!buildLib(name, ref, false, files, commit)) return false;
-    // the manifest next to the library: <module>.ylib.json (the strict checker's third candidate), and <Module>.json when
-    // the manifest carries the signatures itself and no docs/*.json provides them
-    fs::path outLib = G() + "/lib";
-    std::vector<std::string> modules;
-    if (man.contains("modules") && man["modules"].is_array()) for (auto& m : man["modules"]) modules.push_back(m.value("module", ""));
-    else modules.push_back(man.value("module", man.value("name", name)));
-    bool carries = man.contains("functions") || man.contains("classes") || man.contains("signatures");
-    for (const auto& mod : modules) {
-        if (mod.empty() || !utils::isValidName(mod)) continue;
-        files.push_back({fs::path(src) / "ylib.json", outLib / (lowerStr(mod) + ".ylib.json")});
-        bool provided = false;
-        for (const auto& f : files) if (lowerStr(f.second.filename().string()) == lowerStr(mod) + ".json") provided = true;
-        if (carries && !provided && modules.size() == 1) files.push_back({fs::path(src) / "ylib.json", outLib / (mod + ".json")});
-    }
-    if (!fs::exists(fs::path(src) / "ylib.json")) files.erase(std::remove_if(files.begin(), files.end(), [](const std::pair<fs::path, fs::path>& f) { return f.first.filename() == "ylib.json"; }), files.end());
+    manifestFiles(name, src, man, files);
     if (!placeFiles(files)) return false;
     rb.armed = false;
     record(key, ref, commit, extra);
@@ -1075,6 +1085,38 @@ static bool replaceTree(const fs::path& src, const fs::path& dst, const std::set
     return true;
 }
 
+// The folder the nvim or emacs files go to
+static fs::path editorDir(const std::string& target) {
+    fs::path home = homeDir();
+    if (target == "nvim") {
+        // Neovim's stdpath('data'): $XDG_DATA_HOME/nvim, ~/.local/share/nvim; on Windows ...\nvim-data under LOCALAPPDATA
+        const char* x = getenv("XDG_DATA_HOME");
+#ifdef _WIN32
+        const char* la = getenv("LOCALAPPDATA");
+        fs::path data = ((x && *x) ? fs::path(x) : (la && *la) ? fs::path(la) : home / "AppData/Local") / "nvim-data";
+#else
+        fs::path data = ((x && *x) ? fs::path(x) : home / ".local/share") / "nvim";
+#endif
+        return data / "site/pack/ymm/start/ymm";
+    }
+    fs::path emacsHome = home; // Emacs's ~: HOME, on Windows APPDATA when HOME is not set
+#ifdef _WIN32
+    const char* eh = getenv("HOME");
+    const char* ad = getenv("APPDATA");
+    if (eh && *eh) emacsHome = eh;
+    else if (ad && *ad) emacsHome = ad;
+#endif
+    return emacsHome / ".emacs.d/ymm";
+}
+
+static void removeVscodeCopies() {
+    std::error_code ec;
+    std::vector<fs::path> old;
+    for (const auto& e : fs::directory_iterator(fs::path(homeDir()) / ".vscode/extensions", ec))
+        if (e.path().filename().string().rfind("yazdan.y-minus-minus-", 0) == 0) old.push_back(e.path());
+    for (const auto& o : old) fs::remove_all(o, ec);
+}
+
 static bool installEditor(const fs::path& repo, const std::string& target) {
     fs::path home = homeDir();
     std::error_code ec;
@@ -1090,10 +1132,7 @@ static bool installEditor(const fs::path& repo, const std::string& target) {
             return utils::execArgs({"code", "--install-extension", vsix, "--force"});
         }
         fs::path ext = home / ".vscode/extensions";
-        for (const auto& e : fs::directory_iterator(ext, ec)) { // drop older copies of this extension
-            std::string n = e.path().filename().string();
-            if (n.rfind("yazdan.y-minus-minus-", 0) == 0) fs::remove_all(e.path(), ec);
-        }
+        removeVscodeCopies(); // older versions
         fs::path dst = ext / ("yazdan.y-minus-minus-" + version);
         if (!replaceTree(repo, dst, {".git", ".github", ".vscode", "examples", "nvim", "emacs", ".gitignore"})) return false;
         utils::success("VS Code extension copied to " + dst.string() + " (restart VS Code).");
@@ -1101,29 +1140,14 @@ static bool installEditor(const fs::path& repo, const std::string& target) {
     }
     if (target == "nvim") {
         if (!fs::is_directory(repo / "nvim")) { utils::error("The editors repo has no nvim/ folder (yet)."); return false; }
-        // Neovim's stdpath('data'): $XDG_DATA_HOME/nvim, ~/.local/share/nvim; on Windows ...\nvim-data under LOCALAPPDATA
-        const char* x = getenv("XDG_DATA_HOME");
-#ifdef _WIN32
-        const char* la = getenv("LOCALAPPDATA");
-        fs::path data = ((x && *x) ? fs::path(x) : (la && *la) ? fs::path(la) : home / "AppData/Local") / "nvim-data";
-#else
-        fs::path data = ((x && *x) ? fs::path(x) : home / ".local/share") / "nvim";
-#endif
-        fs::path dst = data / "site/pack/ymm/start/ymm";
+        fs::path dst = editorDir(target);
         if (!replaceTree(repo / "nvim", dst)) return false;
         utils::success("Neovim plugin installed to " + dst.string());
         return true;
     }
     if (target == "emacs") {
         if (!fs::is_directory(repo / "emacs")) { utils::error("The editors repo has no emacs/ folder (yet)."); return false; }
-        fs::path emacsHome = home; // Emacs's ~: HOME, on Windows APPDATA when HOME is not set
-#ifdef _WIN32
-        const char* eh = getenv("HOME");
-        const char* ad = getenv("APPDATA");
-        if (eh && *eh) emacsHome = eh;
-        else if (ad && *ad) emacsHome = ad;
-#endif
-        fs::path dst = emacsHome / ".emacs.d/ymm";
+        fs::path dst = editorDir(target);
         if (!replaceTree(repo / "emacs", dst)) return false;
         std::string feature = "ymm-mode";
         for (const auto& e : fs::directory_iterator(dst, ec))
@@ -1206,6 +1230,8 @@ bool readProject(json& data, std::string& entry, std::string& name) {
     }
     return true;
 }
+
+static bool wantsHelp(const std::string& cmd, const std::vector<std::string>& args);
 
 // ---------------------------------------------------------------- project dependencies
 // Module name used in "import X" -> library name. Used when the index has no answer (not reachable, or the library is
@@ -1423,7 +1449,31 @@ std::string ymmBinary() {
     return binPath;
 }
 
+static bool isBuildMode(const std::string& s) { return s == "dev" || s == "release" || s == "native"; }
+
+// What a build mode writes: build/<entry>.yb, build/<entry>.ymc, or the executable build/<project name>
+static std::string outputOf(const std::string& mode, const std::string& entry, const std::string& name) {
+    std::string stem = fs::path(entry).stem().string();
+    if (mode == "native") return "build/" + exeName(utils::isValidName(name) ? name : stem);
+    return "build/" + stem + (mode == "dev" ? ".yb" : ".ymc");
+}
+
+// Is a .ymm file of the project newer than the built file?
+static bool outdatedBuild(const std::string& built) {
+    std::error_code ec;
+    auto t = fs::last_write_time(built, ec);
+    if (ec) return true;
+    for (auto it = fs::recursive_directory_iterator(".", fs::directory_options::skip_permission_denied, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        std::string f = it->path().filename().string();
+        std::error_code e2;
+        if (it->is_directory(e2) && (f == "build" || f[0] == '.')) { it.disable_recursion_pending(); continue; }
+        if (it->path().extension() == ".ymm" && fs::last_write_time(it->path(), e2) > t && !e2) return true;
+    }
+    return false;
+}
+
 int handleBuild(const std::vector<std::string>& args_in) {
+    if (!args_in.empty() && wantsHelp("build", {args_in[0]})) return 0;
     std::vector<std::string> args = args_in;
     resolveProjectPath(args);
 
@@ -1435,36 +1485,36 @@ int handleBuild(const std::vector<std::string>& args_in) {
 
     std::string buildMode = "dev";
     size_t argStart = 0;
-    if (!args.empty() && (args[0] == "dev" || args[0] == "release")) {
+    if (!args.empty() && isBuildMode(args[0])) {
         buildMode = args[0];
         argStart = 1;
     }
 
     utils::header("Building " + name + " in " + buildMode + " mode...");
 
+    std::string built = outputOf(buildMode, entry, name);
+    fs::create_directories("build");
     utils::Argv cmd = {binPath, "-c"};
     if (buildMode == "dev") cmd.push_back("-h");
+    if (buildMode == "native") cmd = {binPath, "-t"};
     cmd.push_back(entry);
+    if (buildMode == "native") cmd.insert(cmd.end(), {"-o", built});
     cmd.insert(cmd.end(), args.begin() + argStart, args.end());
 
     int res = utils::runArgs(cmd);
     if (res != 0) {
         utils::error("Build failed with code " + std::to_string(res));
+        if (buildMode == "native") utils::info("A program the native compiler does not take yet can be built as bytecode: yenv build release");
         return res;
     }
-    fs::create_directories("build");
-    fs::path p(entry);
-    std::string stem = p.stem().string();
-    std::string ext = (buildMode == "dev") ? ".yb" : ".ymc";
-    std::string outPath = stem + ext;
-    if (fs::exists(outPath)) {
-        fs::rename(outPath, "build/" + outPath);
-    }
-    utils::success("Build completed. Output saved to build/" + outPath);
+    std::string inCwd = fs::path(built).filename().string(); // `ymm -c` writes next to where it is started
+    if (buildMode != "native" && fs::exists(inCwd)) fs::rename(inCwd, built);
+    utils::success("Build completed. Output saved to " + built);
     return 0;
 }
 
 int handleRun(const std::vector<std::string>& args_in) {
+    if (!args_in.empty() && wantsHelp("run", {args_in[0]})) return 0;
     std::vector<std::string> args = args_in;
     resolveProjectPath(args);
 
@@ -1476,21 +1526,17 @@ int handleRun(const std::vector<std::string>& args_in) {
 
     std::string runMode = "default";
     size_t argStart = 0;
-    if (!args.empty() && (args[0] == "dev" || args[0] == "release")) {
+    if (!args.empty() && isBuildMode(args[0])) {
         runMode = args[0];
         argStart = 1;
     }
 
     std::string targetFile = entry;
-    fs::path p(entry);
-    std::string stem = p.stem().string();
-
-    if (runMode == "dev" || runMode == "release") {
-        targetFile = "build/" + stem + (runMode == "dev" ? ".yb" : ".ymc");
-        if (!fs::exists(targetFile)) {
-            utils::info("File " + targetFile + " not found. Building it first...");
-            std::vector<std::string> buildArgs = {runMode};
-            int rc = handleBuild(buildArgs);
+    if (runMode != "default") {
+        targetFile = outputOf(runMode, entry, name);
+        if (outdatedBuild(targetFile)) {
+            utils::info(targetFile + (fs::exists(targetFile) ? " is older than the sources." : " not found.") + " Building it first...");
+            int rc = handleBuild({runMode});
             if (rc != 0) return rc;
         }
     }
@@ -1498,6 +1544,7 @@ int handleRun(const std::vector<std::string>& args_in) {
     utils::header("Running " + targetFile);
 
     utils::Argv cmd = {binPath, targetFile};
+    if (runMode == "native") cmd = {fs::absolute(targetFile).string()};
     cmd.insert(cmd.end(), args.begin() + argStart, args.end());
 
     int res = utils::runArgs(cmd);
@@ -1565,8 +1612,33 @@ static const char* kHelp[][2] = {
 "Linux: apt, dnf, pacman or zypper through sudo; macOS: brew (and xcode-select for the compiler); Windows:\n"
 "winget or choco. 'yenv install' does this by itself before each build; YENV_NO_SYSTEM_PACKAGES=1 turns it off."},
 {"init", "Usage: yenv init <name>\n\nCreates a new project folder with src/main.ymm and ymm.json."},
-{"build", "Usage: yenv build [dev|release] [path] [compiler args...]\n\nCompiles the project entry point into build/."},
-{"run", "Usage: yenv run [dev|release] [path] [program args...]\n\nRuns the project (default: from source)."},
+{"uninstall",
+"Usage: yenv uninstall <component>...   (alias: yenv remove)\n"
+"\n"
+"  <lib>...                    libraries; refused while another installed library needs one of them. Inside a\n"
+"                              project they are taken out of ymm.json too\n"
+"  ymm | kit | lsp             the language, the library headers, the language server\n"
+"  editors [vscode|nvim|emacs]...   editor support; without names, for every editor it was installed for\n"
+"  toolchain [--yes]           everything but yenv (asks first)\n"
+"  yenv                        yenv itself"},
+{"delete",
+"Usage: yenv delete <project folder> [--yes]\n"
+"\n"
+"Deletes a project (a folder with a ymm.json) with everything in it. It cannot be undone, so it asks for the\n"
+"folder's name; --yes skips the question."},
+{"build",
+"Usage: yenv build [dev|release|native] [path] [compiler args...]\n"
+"\n"
+"Compiles the project entry point into build/ (default: dev).\n"
+"  dev       readable bytecode, build/<entry>.yb\n"
+"  release   bytecode, build/<entry>.ymc\n"
+"  native    an executable, build/<project name>. Needs a C++ compiler. The program\n"
+"            loads the language core (and the libraries it imports) from ~/.yenv, so it runs on this machine only."},
+{"run",
+"Usage: yenv run [dev|release|native] [path] [program args...]\n"
+"\n"
+"Runs the project (default: from source). With a mode it runs the file of that build, which is made first when\n"
+"it is missing or older than the sources."},
 };
 
 void printHelp() {
@@ -1580,13 +1652,15 @@ void printHelp() {
     std::cout << "  install <lib>[@ref] | <git URL>  A library from the index (raylib, sdl3, audio, tui, httplib, crypto, json, qrgen, opennn, ...).\n";
     std::cout << "  submit [folder]                  Checks a library's ylib.json and prints the index pull request steps.\n";
     std::cout << "  install                          Inside a project: syncs ymm.json with the imports, installs dependencies.\n";
+    std::cout << "  uninstall <component...>         Removes libraries, ymm, lsp, editors, kit, toolchain (all of it) or yenv.\n";
     std::cout << "  update [component...]            Updates everything installed (or the named ones), following stored branches.\n";
     std::cout << "  outdated | check                 Shows installed vs remote commit per component; changes nothing.\n";
     std::cout << "  list                             Installed components, branch and commit.\n";
     std::cout << "  deps [part...]                   Installs the system packages the parts need (done by install too).\n";
     std::cout << "  init <name>                      Initializes a new Ymm project.\n";
-    std::cout << "  build [mode]                     Builds the project (modes: dev, release).\n";
-    std::cout << "  run [mode]                       Runs the project (modes: default, dev, release).\n";
+    std::cout << "  delete <folder>                  Deletes a project (asks for its name first).\n";
+    std::cout << "  build [mode]                     Builds the project (modes: dev, release, native = an executable).\n";
+    std::cout << "  run [mode]                       Runs the project (modes: default, dev, release, native).\n";
     std::cout << "  help [command]                   Shows help.\n";
 }
 
@@ -1922,6 +1996,189 @@ int handleList(const std::vector<std::string>& args) {
     return 0;
 }
 
+// ---------------------------------------------------------------- uninstall and delete
+static bool confirmed(const std::string& question, const std::string& expected) {
+    std::cout << question << " " << std::flush;
+    std::string line;
+    std::getline(std::cin, line);
+    if (line == expected) return true;
+    utils::info("Nothing was removed.");
+    return false;
+}
+
+// Removes a file or folder of the installation. A running .exe on Windows cannot be deleted: it is moved aside (main.cpp clears .old files).
+static bool removePath(const fs::path& p) {
+    std::error_code ec;
+    if (!fs::exists(fs::symlink_status(p, ec))) return true;
+    ec.clear();
+    fs::remove_all(p, ec);
+#ifdef _WIN32
+    if (ec) {
+        fs::path old = p; old += ".old";
+        ec.clear();
+        fs::rename(p, old, ec);
+    }
+#endif
+    if (ec) { utils::error("Cannot remove " + p.string() + ": " + ec.message()); return false; }
+    std::cout << "  removed " << p.string() << "\n";
+    return true;
+}
+
+static void forget(const std::string& key) {
+    json s = loadState();
+    s["components"].erase(key);
+    if (!saveState(s)) utils::warn("Could not write " + statePath());
+}
+
+static bool uninstallEditors(std::vector<std::string> targets) {
+    json s = loadState();
+    std::vector<std::string> have, left;
+    if (s["components"].contains("editors") && s["components"]["editors"].contains("targets"))
+        for (auto& t : s["components"]["editors"]["targets"]) if (t.is_string()) have.push_back(t.get<std::string>());
+    if (targets.empty()) targets = have;
+    bool ok = true;
+    for (const auto& t : targets) {
+        if (std::find(have.begin(), have.end(), t) == have.end()) { utils::error("Editor support for " + t + " is not installed."); return false; }
+        if (t == "vscode") {
+            std::string out;
+            if (onPath("code")) utils::captureArgs({"code", "--uninstall-extension", "yazdan.y-minus-minus"}, out); // fails for a copied folder: that one is removed next
+            removeVscodeCopies();
+            std::cout << "  removed the VS Code extension\n";
+        } else if (!removePath(editorDir(t))) ok = false;
+        if (t == "emacs") utils::info("Take the two ymm lines out of your Emacs init.el.");
+    }
+    if (!ok) return false;
+    for (const auto& h : have) if (std::find(targets.begin(), targets.end(), h) == targets.end()) left.push_back(h);
+    if (!left.empty()) {
+        s["components"]["editors"]["targets"] = left;
+        return saveState(s);
+    }
+    if (!removePath(srcDir("editors"))) return false;
+    forget("editors");
+    return true;
+}
+
+static bool uninstallOne(const std::string& key) {
+    utils::header("Removing " + display(key) + "...");
+    if (key == "editors") return uninstallEditors({});
+    std::vector<fs::path> gone;
+    fs::path bin = fs::path(G()) / "bin";
+    std::error_code ec;
+    if (isLib(key)) {
+        std::string name = key.substr(4), src = srcDir(key);
+        json st = loadState();
+        if (st["components"][key].value("kind", "cpp") == "ymm") gone.push_back(ymmLibDir(name));
+        else {
+            FileList files;
+            json man = readJsonFile(src + "/ylib.json");
+            if (!builtFiles(src, files)) utils::warn("The build folder of " + name + " is gone: look in " + G() + "/lib for files it left.");
+            manifestFiles(name, src, man.is_object() ? man : json::object(), files);
+            for (const auto& f : files) gone.push_back(f.second);
+        }
+    } else if (key == "ymm") {
+        for (const auto& e : fs::directory_iterator(bin, ec)) {
+            std::string f = e.path().filename().string();
+            if (f == exeName("ymm") || f == "strictify.ymm" || f.rfind("libylang_core", 0) == 0 || f.rfind("ylang_core", 0) == 0) gone.push_back(e.path());
+        }
+        gone.push_back(G() + "/ymm_commit.txt"); // written by old versions
+        utils::info("The language docs in " + (fs::path(homeDir()) / "Documents" / "y_lang_docs").string() + " are left alone.");
+    } else if (key == "lsp") gone.push_back(bin / exeName("ymm-lsp"));
+    else if (key == "yenv") {
+        gone.push_back(bin / exeName("yenv"));
+        gone.push_back(G() + "/yenv_commit.txt");
+    }
+    gone.push_back(srcDir(key));
+    bool ok = true;
+    for (const auto& p : gone) if (!removePath(p)) ok = false;
+    if (ok) forget(key);
+    return ok;
+}
+
+int handleUninstall(const std::vector<std::string>& args_in) {
+    if (wantsHelp("uninstall", args_in)) return 0;
+    std::vector<std::string> args = args_in;
+    auto y = std::find_if(args.begin(), args.end(), [](const std::string& a) { return a == "--yes" || a == "-y"; });
+    bool yes = y != args.end();
+    if (yes) args.erase(y);
+    if (args.empty()) { utils::error("Name what to remove. See 'yenv uninstall --help' and 'yenv list'."); return 1; }
+    for (const auto& a : args) if (!utils::isValidName(a) || a[0] == '-') { utils::error("Invalid component name: " + a); return 1; }
+
+    if (isEditorsName(args[0]) && args.size() > 1) return uninstallEditors({args.begin() + 1, args.end()}) ? 0 : 1;
+
+    std::vector<std::string> have = installedKeys(), keys;
+    if (args[0] == "toolchain") {
+        if (args.size() > 1) { utils::error("'toolchain' stands alone: it is everything but yenv."); return 1; }
+        for (const auto& k : have) if (k != "yenv") keys.push_back(k);
+        if (!yes && !confirmed("Remove the language, every library, the language server and the editor support? Type yes:", "yes")) return 1;
+    } else for (const auto& a : args) {
+        std::string k = isEditorsName(a) ? "editors" : (a == "ymm" || a == "kit" || a == "lsp" || a == "yenv") ? a : "lib:" + lowerStr(a);
+        if (std::find(have.begin(), have.end(), k) == have.end()) { utils::error("Not installed: " + a); return 1; }
+        if (std::find(keys.begin(), keys.end(), k) == keys.end()) keys.push_back(k);
+    }
+    for (const auto& k : have) { // a library that stays may need one that goes
+        if (!isLib(k) || std::find(keys.begin(), keys.end(), k) != keys.end()) continue;
+        json man = readJsonFile(srcDir(k) + "/ylib.json");
+        if (!man.is_object() || !man.contains("dependencies") || !man["dependencies"].is_object()) continue;
+        for (auto& [dep, req] : man["dependencies"].items())
+            if (std::find(keys.begin(), keys.end(), "lib:" + lowerStr(dep)) != keys.end()) {
+                utils::error(display(k) + " needs " + dep + ". Remove both: yenv uninstall " + lowerStr(dep) + " " + display(k));
+                return 1;
+            }
+    }
+    bool ok = true;
+    for (const auto& k : keys) if (!uninstallOne(k)) ok = false;
+    if (!ok) { utils::error("Not everything could be removed."); return 1; }
+
+    if (fs::exists("ymm.json")) try { // the counterpart of `yenv install <lib>` inside a project
+        json data;
+        { std::ifstream f("ymm.json"); data = json::parse(f); }
+        bool changed = false;
+        if (data.contains("dependencies") && data["dependencies"].is_object())
+            for (const auto& k : keys) if (isLib(k) && data["dependencies"].erase(k.substr(4))) changed = true;
+        if (changed) {
+            writeProject(data);
+            utils::info("Taken out of the dependencies in ymm.json. While the sources still import it, the next 'yenv run' installs it again.");
+        }
+    } catch (const json::exception& e) { utils::warn(std::string("Could not update ymm.json: ") + e.what()); }
+    if (std::find(keys.begin(), keys.end(), "yenv") != keys.end()) utils::info("What is left is in " + G() + ". Take " + G() + "/bin out of your PATH.");
+    utils::success("Done.");
+    return 0;
+}
+
+// Deletes a project folder: only one with a ymm.json, never a folder that holds the home folder or the yenv installation.
+int handleDelete(const std::vector<std::string>& args_in) {
+    if (wantsHelp("delete", args_in)) return 0;
+    std::vector<std::string> args = args_in;
+    auto y = std::find_if(args.begin(), args.end(), [](const std::string& a) { return a == "--yes" || a == "-y"; });
+    bool yes = y != args.end();
+    if (yes) args.erase(y);
+    if (args.size() != 1 || args[0].empty() || args[0][0] == '-') { utils::error("Name one project folder: yenv delete <folder>"); return 1; }
+    fs::path given = args[0];
+    if (!given.has_filename()) given = given.parent_path(); // "app/"
+    if (fs::is_symlink(given)) { utils::error(args[0] + " is a link. Name the folder it points to."); return 1; }
+    if (!fs::is_regular_file(given / "ymm.json")) { utils::error(args[0] + " is not a project (it has no ymm.json)."); return 1; }
+    fs::path dir = fs::canonical(given);
+    for (const std::string& keep : {homeDir(), G()}) {
+        std::error_code ec;
+        fs::path k = fs::weakly_canonical(keep, ec), in = k.lexically_relative(dir), out = dir.lexically_relative(k);
+        bool holdsIt = !in.empty() && *in.begin() != "..", insideYenv = keep == G() && !out.empty() && *out.begin() != "..";
+        if (holdsIt || insideYenv) { utils::error("Refusing to delete " + dir.string() + "."); return 1; }
+    }
+    std::string name = dir.filename().string();
+    size_t files = 0;
+    for (const auto& e : fs::recursive_directory_iterator(dir, fs::directory_options::skip_permission_denied)) if (!e.is_directory()) files++;
+    std::cout << dir.string() << ": " << files << " files. This cannot be undone.\n";
+    std::string dirty;
+    if (fs::exists(dir / ".git") && utils::captureArgs({"git", "-C", dir.string(), "status", "--porcelain"}, dirty) && !dirty.empty()) utils::warn("It has changes that are not committed.");
+    if (!yes && !confirmed("Type the folder's name (" + name + ") to delete it:", name)) return 1;
+    fs::current_path(dir.parent_path()); // the shell may stand inside it
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    if (ec) { utils::error("Cannot delete " + dir.string() + ": " + ec.message()); return 1; }
+    utils::success("Deleted " + dir.string());
+    return 0;
+}
+
 int run(int argc, char** argv) {
     if (argc < 2) {
         printHelp();
@@ -1936,6 +2193,8 @@ int run(int argc, char** argv) {
 
     try {
         if (command == "install") return handleInstall(args);
+        if (command == "uninstall" || command == "remove") return handleUninstall(args);
+        if (command == "delete") return handleDelete(args);
         if (command == "init") return handleInit(args);
         if (command == "build") return handleBuild(args);
         if (command == "run") return handleRun(args);

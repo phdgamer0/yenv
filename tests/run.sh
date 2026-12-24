@@ -115,8 +115,8 @@ OLDREAL=$(realsum)
 
 step "help and input validation"
 y help > "$LOG/help.txt" 2>&1; cat "$LOG/help.txt"
-for w in "install toolchain" "install ymm" "install lsp" "install editors" "update" "outdated" "list"; do check "help mentions '$w'" has "$LOG/help.txt" "$w"; done
-for c in install update outdated list; do check "$c --help" bash -c "'$YENV' $c --help | grep -q Usage"; done
+for w in "install toolchain" "install ymm" "install lsp" "install editors" "uninstall" "delete" "update" "outdated" "list"; do check "help mentions '$w'" has "$LOG/help.txt" "$w"; done
+for c in install uninstall delete build run update outdated list; do check "$c --help" bash -c "'$YENV' $c --help | grep -q Usage"; done
 y install ymm --branch '../x' >/dev/null 2>&1; [ $? -ne 0 ] && ok "rejects --branch ../x" || bad "rejects --branch ../x"
 y install ymm --branch '-x'   >/dev/null 2>&1; [ $? -ne 0 ] && ok "rejects --branch -x" || bad "rejects --branch -x"
 y install 'a;b' >/dev/null 2>&1;               [ $? -ne 0 ] && ok "rejects library name a;b" || bad "rejects library name a;b"
@@ -229,6 +229,18 @@ VER=$(cat "$Y/src/vscode-support-for-y--/VERSION")
 check "vscode extension folder yazdan.y-minus-minus-$VER with package.json" test -f "$HOME/.vscode/extensions/yazdan.y-minus-minus-$VER/package.json"
 check "vscode copy has no .git" test ! -e "$HOME/.vscode/extensions/yazdan.y-minus-minus-$VER/.git"
 check "state: editors targets include vscode, nvim, emacs" bash -c "grep -q vscode '$Y/state.json' && grep -q nvim '$Y/state.json' && grep -q emacs '$Y/state.json'"
+
+step "projects: build native, run, refusals"
+P=$(mktemp -d "$T/projects.XXXX"); cd "$P" || exit 2
+y init app > /dev/null 2>&1
+y build native app > "$LOG/native.txt" 2>&1; rc=$?
+[ $rc = 0 ] && ok "build native exits 0" || { bad "build native exits 0"; tail "$LOG/native.txt"; }
+./app/build/app 2>&1 | grep -q "Hello, Ymm" && ok "build/app is an executable that runs" || bad "build/app is an executable that runs"
+y build release app > /dev/null 2>&1; sleep 1; sed -i 's/Hello, Ymm/Second version/' app/src/main.ymm
+y run release app 2>&1 | grep -q "Second version" && ok "run release rebuilds after a change of the source" || bad "run release rebuilds after a change of the source"
+mkdir plain; y delete plain > "$LOG/del.txt" 2>&1; [ $? -ne 0 ] && grep -q "not a project" "$LOG/del.txt" && ok "delete refuses a folder without ymm.json" || bad "delete refuses a folder without ymm.json"
+y uninstall raylib > /dev/null 2>&1; [ $? -ne 0 ] && ok "uninstall of something not installed fails" || bad "uninstall of something not installed fails"
+cd "$HERE" || exit 2
 
 step "final list"
 y list | tee "$LOG/list2.txt"

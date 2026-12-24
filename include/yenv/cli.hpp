@@ -9,6 +9,8 @@ namespace yenv {
         
         // Command handlers (return process exit code, 0 = success)
         int handleInstall(const std::vector<std::string>& args);
+        int handleUninstall(const std::vector<std::string>& args);
+        int handleDelete(const std::vector<std::string>& args);
         int handleInit(const std::vector<std::string>& args);
         int handleBuild(const std::vector<std::string>& args);
         int handleRun(const std::vector<std::string>& args);

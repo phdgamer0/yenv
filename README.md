@@ -92,15 +92,25 @@ This creates a new folder containing:
 Yenv automatically routes outputs to the `build/` folder.
 - **`yenv build dev`**: Compiles your project into a human-readable bytecode format (`build/main.yb`).
 - **`yenv build release`**: Compiles your project into an optimized bytecode format (`build/main.ymc`).
+- **`yenv build native`**: Compiles your project into an executable (`build/<project name>`). It needs a C++ compiler, and the program loads the language core and the imported libraries from `~/.yenv`, so it runs on this machine only.
 
 *You can append any extra flags (e.g., `yenv build dev --my-custom-flag`) and they will be passed straight to the compiler.*
 
 ### 4. Running Your Project
 - **`yenv run`**: Interprets your `.ymm` source code on the fly.
-- **`yenv run dev`**: Executes your `build/main.yb` file. *(If it hasn't been built yet, Yenv will automatically build it for you first!)*
+- **`yenv run dev`**: Executes your `build/main.yb` file. *(Yenv builds it first when it is missing or older than your sources; the same holds for the other two.)*
 - **`yenv run release`**: Executes your `build/main.ymc` file.
+- **`yenv run native`**: Executes `build/<project name>`.
 
 **Pro Tip:** You don't have to be in the project folder to run it! You can run `yenv run release /path/to/project` from anywhere, and Yenv will internally lock the CWD to the project root, keeping all your file I/O operations perfectly intact.
+
+### Deleting a project, removing components
+```bash
+yenv delete my_awesome_project   # the whole folder, after you typed its name (--yes skips the question)
+yenv uninstall json httplib      # libraries; inside a project they are taken out of ymm.json too
+yenv uninstall editors nvim      # also: ymm, lsp, kit, yenv
+yenv uninstall toolchain         # everything but yenv, asks first
+```
 
 ### 5. Toolchain, branches, libraries, editors
 ```bash
