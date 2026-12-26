@@ -238,6 +238,9 @@ y build native app > "$LOG/native.txt" 2>&1; rc=$?
 ./app/build/app 2>&1 | grep -q "Hello, Ymm" && ok "build/app is an executable that runs" || bad "build/app is an executable that runs"
 y build release app > /dev/null 2>&1; sleep 1; sed -i 's/Hello, Ymm/Second version/' app/src/main.ymm
 y run release app 2>&1 | grep -q "Second version" && ok "run release rebuilds after a change of the source" || bad "run release rebuilds after a change of the source"
+mkdir -p app/src/parts; printf 'define function name(): { return "from a module" }\n' > app/src/parts/names.ymm
+printf 'import name from "parts/names.ymm"\ndefine function main(): { println(name()) }\n' > app/src/main.ymm
+for m in dev release; do y run $m app 2>&1 | grep -q "from a module" && ok "run $m finds the modules of the project" || bad "run $m finds the modules of the project"; done
 mkdir plain; y delete plain > "$LOG/del.txt" 2>&1; [ $? -ne 0 ] && grep -q "not a project" "$LOG/del.txt" && ok "delete refuses a folder without ymm.json" || bad "delete refuses a folder without ymm.json"
 y uninstall raylib > /dev/null 2>&1; [ $? -ne 0 ] && ok "uninstall of something not installed fails" || bad "uninstall of something not installed fails"
 cd "$HERE" || exit 2

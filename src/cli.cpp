@@ -1472,6 +1472,23 @@ static bool outdatedBuild(const std::string& built) {
     return false;
 }
 
+// Bytecode loads its modules when it runs and looks for them next to itself: build/ gets the .ymm files of the entry's folder, in the same subfolders
+static void copyModules(const std::string& entry) {
+    fs::path root = fs::path(entry).parent_path();
+    if (root.empty()) root = ".";
+    std::vector<fs::path> modules;
+    for (auto it = fs::recursive_directory_iterator(root, fs::directory_options::skip_permission_denied); it != fs::recursive_directory_iterator(); ++it) {
+        std::string f = it->path().filename().string();
+        if (it->is_directory() && (f == "build" || f[0] == '.')) { it.disable_recursion_pending(); continue; }
+        if (it->is_regular_file() && it->path().extension() == ".ymm" && !fs::equivalent(it->path(), entry)) modules.push_back(it->path());
+    }
+    for (const auto& m : modules) {
+        fs::path to = fs::path("build") / m.lexically_relative(root);
+        fs::create_directories(to.parent_path());
+        fs::copy_file(m, to, fs::copy_options::overwrite_existing);
+    }
+}
+
 int handleBuild(const std::vector<std::string>& args_in) {
     if (!args_in.empty() && wantsHelp("build", {args_in[0]})) return 0;
     std::vector<std::string> args = args_in;
@@ -1509,6 +1526,7 @@ int handleBuild(const std::vector<std::string>& args_in) {
     }
     std::string inCwd = fs::path(built).filename().string(); // `ymm -c` writes next to where it is started
     if (buildMode != "native" && fs::exists(inCwd)) fs::rename(inCwd, built);
+    if (buildMode != "native") copyModules(entry);
     utils::success("Build completed. Output saved to " + built);
     return 0;
 }
