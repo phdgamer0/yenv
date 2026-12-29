@@ -193,7 +193,7 @@ static std::string remoteHead(const std::string& url, const std::string& ref) {
     std::string out;
     Argv a = {"git", "ls-remote", "--", url};
     if (ref.empty()) a.push_back("HEAD");
-    else for (std::string p : {"refs/heads/" + ref, "refs/tags/" + ref, "refs/tags/" + ref + "^{}"}) a.push_back(p);
+    else for (const std::string& p : {"refs/heads/" + ref, "refs/tags/" + ref, "refs/tags/" + ref + "^{}"}) a.push_back(p);
     if (!utils::captureArgs(a, out)) return "";
     std::stringstream ss(out);
     std::string line, head, tag, peeled;
@@ -2020,8 +2020,8 @@ int handleList(const std::vector<std::string>& args) {
         if (k == "yenv" && !s["components"].contains("yenv") && c.empty()) continue; // never recorded
         std::string extra;
         if (isLib(k) && s["components"].contains(k)) {
-            const json& c = s["components"][k];
-            extra = c.value("kind", "") + (c.value("version", "").empty() ? "" : " " + c.value("version", ""));
+            const json& lib = s["components"][k];
+            extra = lib.value("kind", "") + (lib.value("version", "").empty() ? "" : " " + lib.value("version", ""));
         }
         if (k == "editors" && s["components"][k].contains("targets"))
             for (auto& t : s["components"][k]["targets"]) extra += (extra.empty() ? "" : ",") + t.get<std::string>();

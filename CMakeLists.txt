@@ -36,6 +36,8 @@ if(MSVC)
   # sources are UTF-8 (the ✓ marks); getenv and friends are fine here
   target_compile_options(yenv PRIVATE /utf-8 /W3)
   target_compile_definitions(yenv PRIVATE _CRT_SECURE_NO_WARNINGS)
+else()
+  target_compile_options(yenv PRIVATE -Wall -Wextra)
 endif()
 
 find_package(Threads REQUIRED)
