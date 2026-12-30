@@ -2235,6 +2235,14 @@ static bool uninstallOne(const std::string& key) {
             if (!builtFiles(src, files)) utils::warn("The build folder of " + name + " is gone: look in " + G() + "/lib for files it left.");
             manifestFiles(name, src, man.is_object() ? man : json::object(), files);
             for (const auto& f : files) gone.push_back(f.second);
+            // a DLL that another installed library brought as well stays
+            for (const auto& other : installedKeys()) {
+                if (other == key || !isLib(other) || st["components"][other].value("kind", "cpp") == "ymm") continue;
+                FileList theirs;
+                builtFiles(srcDir(other), theirs);
+                for (const auto& f : theirs)
+                    if (f.second.extension() == ".dll") gone.erase(std::remove(gone.begin(), gone.end(), f.second), gone.end());
+            }
         }
     } else if (key == "ymm") {
         for (const auto& e : fs::directory_iterator(bin, ec)) {
