@@ -283,6 +283,12 @@ static const std::map<std::string, SysPkgs> kSysPkgs = {
                    "libpulse-devel", "libudev-devel", "dbus-1-devel"}, {}}},
     {"lib:crypto", {{"libssl-dev"}, {"openssl-devel"}, {"openssl"}, {"libopenssl-devel"}, {"openssl@3"}}},
     // Boost is not here: its headers come from the library's own "header_deps" (below), which needs no root and no package manager
+    {"lib:sqlite", {{"libsqlite3-dev"}, {"sqlite-devel"}, {"sqlite"}, {"sqlite3-devel"}, {"sqlite"}}},
+    {"lib:curl", {{"libcurl4-openssl-dev"}, {"libcurl-devel"}, {"curl"}, {"libcurl-devel"}, {"curl"}}},
+    {"lib:zlib", {{"zlib1g-dev"}, {"zlib-devel"}, {"zlib"}, {"zlib-devel"}, {}}},
+    {"lib:treesitter", {{"libtree-sitter-dev", "libpcre2-dev"}, {"libtree-sitter-devel", "pcre2-devel"}, {"tree-sitter", "pcre2"}, {"tree-sitter-devel", "pcre2-devel"}, {"tree-sitter", "pcre2"}}},
+    {"lib:protobuf", {{"libprotobuf-dev"}, {"protobuf-devel"}, {"protobuf"}, {"protobuf-devel"}, {"protobuf"}}},
+    {"lib:ncurses", {{"libncurses-dev"}, {"ncurses-devel"}, {"ncurses"}, {"ncurses-devel"}, {}}},
     {"lib:httplib", {{"libssl-dev", "zlib1g-dev"}, {"openssl-devel", "zlib-devel"}, {"openssl", "zlib"}, {"libopenssl-devel", "zlib-devel"}, {"openssl@3"}}},
 };
 
@@ -739,6 +745,10 @@ static int builtFiles(const std::string& dir, FileList& out) {
         for (const auto& entry : fs::directory_iterator(d, ec)) {
             std::string fname = entry.path().filename().string();
             const std::string* p = fname.rfind(prefix, 0) == 0 ? &prefix : (fname.rfind(altPrefix, 0) == 0 ? &altPrefix : nullptr);
+#ifdef _WIN32
+            // a DLL that the build left next to the library (OpenSSL, SDL ...) is one it loads: it goes next to it
+            if (!p && entry.path().extension() == ".dll") { out.push_back({entry.path(), outLib / fname}); continue; }
+#endif
             if (!p || fname.size() <= p->size() + suffix.size() || fname.compare(fname.size() - suffix.size(), suffix.size(), suffix) != 0) continue;
             std::string module = fname.substr(p->size(), fname.size() - p->size() - suffix.size());
             std::transform(module.begin(), module.end(), module.begin(), [](unsigned char ch) { return std::tolower(ch); });
@@ -761,6 +771,12 @@ static bool buildLib(const std::string& name, const std::string& ref, bool fetch
         utils::error("Ymm toolchain not found. Run 'yenv install ymm' first.");
         return false;
     }
+#ifdef _WIN32
+    if (!fs::exists(tc + "/include/ylang/library_host.hpp")) { // a DLL gets what it needs from ymm through this table
+        utils::error("The installed ymm is too old for C++ libraries on Windows (its headers lack ylang/library_host.hpp). Run 'yenv update ymm' first.");
+        return false;
+    }
+#endif
     std::string b, c;
     if (!installedInfo("kit", b, c) || !fs::exists(srcDir("kit"))) {
         utils::info("Library kit missing, installing it first.");
@@ -772,6 +788,8 @@ static bool buildLib(const std::string& name, const std::string& ref, bool fetch
     Argv cfg = {"-DYLANG_DIR=" + tc, "-DYLIB_KIT_DIR=" + srcDir("kit")};
     if (!ensureHeaderDeps(dir, cfg)) return false;
 #ifdef _WIN32
+    // _INIT keeps CMake's own defaults such as /EHsc; YLANG_LIBRARY makes the headers take everything from ymm through its table
+    cfg.push_back("-DCMAKE_CXX_FLAGS_INIT=/DYLANG_LIBRARY /DNOMINMAX /DWIN32_LEAN_AND_MEAN /utf-8 /bigobj /Zc:__cplusplus");
     std::string ssl = opensslRoot(); // an incomplete OpenSSL folder may come first in CMake's own search
     if (!ssl.empty()) cfg.push_back("-DOPENSSL_ROOT_DIR=" + ssl);
 #endif
@@ -1056,12 +1074,6 @@ bool installLibrary(const std::string& name, const std::string& refIn, const std
     if (kind.empty()) kind = man.value("kind", "cpp");
     if (version.empty()) version = man.value("version", "");
 
-#ifdef _WIN32
-    if (kind == "cpp") { // a DLL must know every symbol when it is linked, and ymm.exe offers none: minutes of building would end in LNK2019
-        utils::error(name + " is a C++ library, and those do not work on Windows yet. ymm itself does, and so do libraries written in y--.");
-        return false;
-    }
-#endif
     if (kind == "cpp") {
         int have = toolchainAbi(), want = man.value("abi", 0);
         std::vector<int> ok;
@@ -1621,7 +1633,7 @@ int handleBuild(const std::vector<std::string>& args_in) {
     int res = utils::runArgs(cmd);
     if (res != 0) {
         utils::error("Build failed with code " + codeText(res));
-        if (buildMode == "native") utils::info("A program the native compiler does not take yet can be built as bytecode: yenv build release");
+        if (buildMode == "native" && std::find(args.begin(), args.end(), "--static") == args.end()) utils::info("A program the native compiler does not take yet can be built as bytecode: yenv build release");
         return res;
     }
     std::string inCwd = fs::path(built).filename().string(); // `ymm -c` writes next to where it is started
@@ -1698,7 +1710,8 @@ static const char* kHelp[][2] = {
 "  <lib>[@ref]                 a library of the index (y-lib-index; @ref is a version, tag or branch), or a\n"
 "                              y-lib-<name> repo when the index does not know it. --branch <b> is the same as @b.\n"
 "                              C++ libraries are built (ABI checked against the installed ymm), .ymm libraries are\n"
-"                              copied to ~/.yenv/lib/ymm/<name>, which `import \"x.ymm\"` searches.\n"
+"                              copied to ~/.yenv/lib/ymm/<name>, which `import \"x.ymm\"` searches. On Windows a C++\n"
+"                              library becomes a DLL; that needs a ymm that has include/ylang/library_host.hpp.\n"
 "  <git URL> [--branch b]      a library that is not in the index, straight from its repository\n"
 "  (no target)                 inside a project: add imported libraries to ymm.json, install the dependencies\n"
 "                              and reinstall those whose installed ref differs from ymm.json\n"
@@ -1771,7 +1784,8 @@ static const char* kHelp[][2] = {
 "Builds build/<project name>, one executable with the language core and the imported libraries linked in, to copy\n"
 "to machines without y--. On Linux such a program needs no shared library at all, unless it uses Events, extern\n"
 "blocks or a library that opens windows or sound (raylib, sdl3, audio); then the last line names what the other\n"
-"machine must have. The first export compiles the core (and OpenSSL, if a library uses it) and takes minutes."},
+"machine must have. The first export compiles the core (and OpenSSL, if a library uses it) and takes minutes.\n"
+"Not available on Windows yet: a native program there loads the libraries it imports (DLLs) from ~/.yenv/lib."},
 {"run",
 "Usage: yenv run [dev|release|native] [path] [program args...]\n"
 "\n"

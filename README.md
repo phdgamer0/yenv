@@ -46,7 +46,9 @@ On Windows Yenv builds with the newest compiler, Visual Studio 2026, like the pr
 Visual Studio is there it installs the 2026 C++ Build Tools (a few GB) next to it, and CMake 4.2 or newer, which 2026 needs. If that is
 not possible, or with `YENV_NO_SYSTEM_PACKAGES=1`, it builds with the older one (Visual Studio 2022 works). `yenv update` keeps both
 up to date and rebuilds ymm when the compiler changed. With `CMAKE_GENERATOR` set the choice of the compiler is yours.
-C++ libraries (raylib, json, ...) do not work on Windows yet; `yenv install <lib>` says so.
+C++ libraries (json, raylib, ...) work on Windows too: they are built here as DLLs (`y-<name>.dll` in `~/.yenv/lib`) and take what they need from the running
+ymm or native program, so they are not linked against ymm. A ymm installed before that change lacks `ylang/library_host.hpp`; `yenv install <lib>` then says to run `yenv update ymm`.
+On a GitHub runner the first `yenv install ymm` took about 11 minutes, a small library 15 to 40 seconds. A DLL that a running program holds is moved aside (`*.old`) on `yenv update` and removed at the next start of yenv.
 
 By hand, if you prefer:
 
@@ -99,7 +101,7 @@ Yenv automatically routes outputs to the `build/` folder.
 - **`yenv build dev`**: Compiles your project into a human-readable bytecode format (`build/main.yb`). Bytecode loads the modules of the project when it runs, so they are copied to `build/` with it (the same for `release`).
 - **`yenv build release`**: Compiles your project into an optimized bytecode format (`build/main.ymc`).
 - **`yenv build native`**: Compiles your project into an executable (`build/<project name>`). It needs a C++ compiler, and the program loads the language core and the imported libraries from `~/.yenv`, so it runs on this machine only.
-- **`yenv export`** (or `yenv build native --static`): The same executable with the core and the libraries linked in, to copy to machines without y--. On Linux it needs no shared library at all, unless the project uses `Events`, `extern` blocks or a window/sound library (`raylib`, `sdl3`, `audio`); then Yenv prints what the other machine must have. The first export takes minutes: it compiles the core, and OpenSSL when a library needs it.
+- **`yenv export`** (or `yenv build native --static`): The same executable with the core and the libraries linked in, to copy to machines without y--. On Windows it is not available yet (a native program there has the core inside, but the libraries it imports stay DLLs in `~/.yenv/lib`). On Linux it needs no shared library at all, unless the project uses `Events`, `extern` blocks or a window/sound library (`raylib`, `sdl3`, `audio`); then Yenv prints what the other machine must have. The first export takes minutes: it compiles the core, and OpenSSL when a library needs it.
 
 *You can append any extra flags (e.g., `yenv build dev --my-custom-flag`) and they will be passed straight to the compiler.*
 
@@ -144,7 +146,7 @@ locations, `YENV_JOBS` to limit build parallelism.
 The library's `ylib.json` (name, version, kind, entry, ABI, dependencies, signatures) says what it is:
 
 - `kind: cpp`: built with the kit against the installed headers; a library made for an
-  older ABI (`YLANG_ABI_VERSION`) than the installed ymm's is built with a warning, one that needs a newer ymm is refused. `liby-<name>.so`, `<module>.json` (signatures for the strict checker)
+  older ABI (`YLANG_ABI_VERSION`) than the installed ymm's is built with a warning, one that needs a newer ymm is refused. `liby-<name>.so` (`y-<name>.dll` on Windows, with any DLL the build left next to it), `<module>.json` (signatures for the strict checker)
   and `<module>.ylib.json` land in `~/.yenv/lib`.
 - `kind: ymm`: a pure y-- library, copied to `~/.yenv/lib/ymm/<name>/`; `import "<entry>"` finds it when the file is
   not next to the program (ymm searches that folder after the working directory and the importing module's folder).
@@ -195,7 +197,7 @@ Yenv relies on a standard global directory located at `~/.yenv/`:
 - `~/.yenv/toolchain/`: The active, cloned git repository of the Ymm language, preserving your CMake `_deps` cache.
 - `~/.yenv/state.json`: `{"version":1,"components":{"<key>":{"branch":"","commit":"<sha>"}}}`. Keys: `ymm`, `kit`,
   `lsp`, `editors` (also `"targets"`), `yenv`, `lib:<name>`. An empty branch means the remote default branch.
-- `~/.yenv/src/<repo>`: clones of libraries, kit, lsp, editors; `~/.yenv/lib`: library `.so` and `docs/*.json`.
+- `~/.yenv/src/<repo>`: clones of libraries, kit, lsp, editors; `~/.yenv/lib`: library `.so` (`.dylib`, `.dll`) and `docs/*.json`.
 - `ymm_commit.txt` / `yenv_commit.txt` from older versions are still read when `state.json` has no entry.
 
 ---
