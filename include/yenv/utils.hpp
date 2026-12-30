@@ -30,6 +30,9 @@ namespace utils {
     bool execArgs(const Argv& argv);
     // Same, but stdout is captured (trailing newline trimmed) and stderr is dropped. True on exit code 0.
     bool captureArgs(const Argv& argv, std::string& out);
+#ifdef _WIN32
+    bool findsProgram(const std::string& prog); // what runArgs would start
+#endif
 
     // Input validation for anything that becomes a path or a git ref
     bool isValidName(const std::string& s);  // ^[A-Za-z0-9_-]+$

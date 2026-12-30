@@ -103,17 +103,24 @@ static bool spawnWin(const Argv& a, HANDLE out, PROCESS_INFORMATION& pi) {
     }
     STARTUPINFOW si{};
     si.cb = sizeof si;
-    HANDLE nul = INVALID_HANDLE_VALUE;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    // our own handles (a console, or the file or pipe of `yenv run > log`): copies that a child can inherit
+    HANDLE std3[3] = {};
+    const DWORD which[3] = {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
+    for (int i = 0; i < 3; i++) {
+        HANDLE h = GetStdHandle(which[i]);
+        if (out && i > 0) continue;
+        if (h && h != INVALID_HANDLE_VALUE) DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &std3[i], 0, TRUE, DUPLICATE_SAME_ACCESS);
+    }
     if (out) {
         SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
-        nul = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
-        si.dwFlags = STARTF_USESTDHANDLES;
-        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-        si.hStdOutput = out;
-        si.hStdError = nul;
+        std3[2] = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
     }
-    BOOL ok = CreateProcessW(app.c_str(), &line[0], nullptr, nullptr, out ? TRUE : FALSE, 0, nullptr, nullptr, &si, &pi);
-    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    si.hStdInput = std3[0];
+    si.hStdOutput = out ? out : std3[1];
+    si.hStdError = std3[2];
+    BOOL ok = CreateProcessW(app.c_str(), &line[0], nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi);
+    for (HANDLE h : std3) if (h && h != INVALID_HANDLE_VALUE) CloseHandle(h);
     return ok != 0;
 }
 
@@ -126,10 +133,12 @@ static int waitWin(PROCESS_INFORMATION& pi) {
     return (int)code;
 }
 
+bool findsProgram(const std::string& prog) { return !findProgram(prog).empty(); }
+
 int runArgs(const Argv& a) {
     std::cout.flush(); std::cerr.flush();
     PROCESS_INFORMATION pi{};
-    if (!spawnWin(a, nullptr, pi)) return 127;
+    if (!spawnWin(a, nullptr, pi)) { error("Cannot start " + (a.empty() ? std::string() : a[0]) + "."); return 127; }
     return waitWin(pi);
 }
 

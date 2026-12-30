@@ -28,7 +28,7 @@ With Yenv, you'll never have to worry about manual CMake builds or resolving rel
 
 Because Yenv is responsible for installing everything else, you bootstrap it once. It runs on Linux, macOS and
 Windows. The installers bring what a fresh machine lacks (git, CMake and a C++17 compiler: the distribution's
-packages on Linux, the Xcode command line tools and Homebrew on macOS, the Visual Studio 2022 C++ Build Tools through
+packages on Linux, the Xcode command line tools and Homebrew on macOS, the Visual Studio 2026 C++ Build Tools through
 winget or choco on Windows), build Yenv from source and put it in `~/.yenv/bin` on your `PATH`:
 
 ```bash
@@ -41,6 +41,12 @@ irm https://raw.githubusercontent.com/phdgamer0/yenv/main/install.ps1 | iex     
 After that every `yenv install` also installs the system packages the part needs before it builds (for example
 X11 and GL headers for raylib, OpenSSL for crypto and httplib; `sudo` asks for your password on Linux). `yenv deps
 <part...>` does only that step; `YENV_NO_SYSTEM_PACKAGES=1` turns it off. `YENV_HOME` moves Yenv's folder (default `~/.yenv`).
+
+On Windows Yenv builds with the newest compiler, Visual Studio 2026, like the project's own checks. When only an older
+Visual Studio is there it installs the 2026 C++ Build Tools (a few GB) next to it, and CMake 4.2 or newer, which 2026 needs. If that is
+not possible, or with `YENV_NO_SYSTEM_PACKAGES=1`, it builds with the older one (Visual Studio 2022 works). `yenv update` keeps both
+up to date and rebuilds ymm when the compiler changed. With `CMAKE_GENERATOR` set the choice of the compiler is yours.
+C++ libraries (raylib, json, ...) do not work on Windows yet; `yenv install <lib>` says so.
 
 By hand, if you prefer:
 

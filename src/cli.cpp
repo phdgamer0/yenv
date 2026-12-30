@@ -21,6 +21,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <shlobj.h>
 #else
 #include <unistd.h>
 #endif
@@ -53,6 +54,18 @@ std::string exeName(const std::string& base) {
 
 static std::string G() { return utils::getGlobalDir(); }
 static std::string homeDir() { return fs::path(G()).parent_path().string(); }
+static fs::path docsDir() {
+#ifdef _WIN32
+    PWSTR w = nullptr; // the Documents folder may have moved (OneDrive); with YENV_HOME everything stays next to that folder
+    const char* y = getenv("YENV_HOME");
+    if (!(y && *y) && SHGetKnownFolderPath(FOLDERID_Documents, 0, nullptr, &w) == S_OK) {
+        fs::path p = fs::path(w) / "y_lang_docs";
+        CoTaskMemFree(w);
+        return p;
+    }
+#endif
+    return fs::path(homeDir()) / "Documents" / "y_lang_docs";
+}
 
 // ---------------------------------------------------------------- repositories
 // One table: component key -> repository name. Libraries not listed are "y-lib-<name>".
@@ -274,16 +287,50 @@ static const std::map<std::string, SysPkgs> kSysPkgs = {
 };
 
 static bool onPath(const std::string& prog);
+// An exit status as text: a crash on Windows is 0xC0000005, not -1073741819.
+static std::string codeText(int code) {
+    if (code >= 0) return std::to_string(code);
+    char b[16];
+    std::snprintf(b, sizeof b, "0x%08X", (unsigned)code);
+    return b;
+}
+static bool versionLess(const std::string& a, const std::string& b);
 
-static bool haveCompiler() {
+static bool systemPackagesOff() {
+    const char* off = getenv("YENV_NO_SYSTEM_PACKAGES");
+    return off && *off && std::string(off) != "0";
+}
+
 #ifdef _WIN32
-    if (onPath("cl") || onPath("g++") || onPath("clang++")) return true;
-    // Visual Studio is found by CMake without being on PATH
+// A property of the newest Visual Studio with the C++ compiler, "" when there is none. CMake finds it without PATH.
+static std::string vsProperty(const std::string& name) {
     const char* pf = getenv("ProgramFiles(x86)");
     std::string vswhere = std::string(pf ? pf : "C:\\Program Files (x86)") + "\\Microsoft Visual Studio\\Installer\\vswhere.exe";
     std::string out;
     return fs::exists(vswhere) && utils::captureArgs({vswhere, "-latest", "-products", "*", "-requires",
-                                                      "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath"}, out) && !out.empty();
+                                                      "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", name}, out) ? out : "";
+}
+static int visualStudio() { return atoi(vsProperty("installationVersion").c_str()); } // 17 = 2022, 18 = 2026, 0 = none
+// CMake 4.2 is the first that can use Visual Studio 2026. An older one (Strawberry Perl, pip) may come first on PATH: then the official installer's is put before it.
+static bool cmakeKnows2026() {
+    auto knows = [](const std::string& exe) {
+        std::string out;
+        const std::string key = "cmake version ";
+        return utils::captureArgs({exe, "--version"}, out) && out.rfind(key, 0) == 0 && !versionLess(out.substr(key.size()), "4.2");
+    };
+    if (knows("cmake")) return true;
+    const char* pf = getenv("ProgramFiles");
+    const std::string dir = std::string(pf ? pf : "C:\\Program Files") + "\\CMake\\bin";
+    if (!knows(dir + "\\cmake.exe")) return false;
+    const char* path = getenv("PATH");
+    _putenv_s("PATH", (dir + ";" + (path ? path : "")).c_str());
+    return true;
+}
+#endif
+
+static bool haveCompiler() {
+#ifdef _WIN32
+    return onPath("cl") || onPath("g++") || onPath("clang++") || visualStudio() > 0;
 #else
     return onPath("c++") || onPath("g++") || onPath("clang++");
 #endif
@@ -302,26 +349,36 @@ static void refreshPathFromRegistry() {
     };
     std::wstring p = read(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment") + L";" +
                      read(HKEY_CURRENT_USER, L"Environment");
-    wchar_t cur[32767];
-    DWORD n = GetEnvironmentVariableW(L"Path", cur, 32767);
-    if (n > 0 && n < 32767) p += L";" + std::wstring(cur);
-    SetEnvironmentVariableW(L"Path", p.c_str());
-    int len = WideCharToMultiByte(CP_UTF8, 0, p.c_str(), -1, nullptr, 0, nullptr, nullptr);
-    std::string u(len > 0 ? len - 1 : 0, '\0');
-    if (len > 1) WideCharToMultiByte(CP_UTF8, 0, p.c_str(), -1, &u[0], len, nullptr, nullptr);
-    _putenv_s("PATH", u.c_str()); // getenv() reads the CRT copy
+    static const std::wstring start = [] { const wchar_t* w = _wgetenv(L"PATH"); return std::wstring(w ? w : L""); }(); // the PATH we were started with
+    _wputenv_s(L"PATH", (p + L";" + start).c_str());
 }
 
-static bool wingetOrChoco(const std::string& wingetId, const std::string& chocoName, const Argv& wingetExtra = {}) {
+static bool wingetOrChoco(const std::string& wingetId, const Argv& chocoNames, const Argv& wingetExtra = {}) {
     bool ok = false;
     if (onPath("winget")) {
         Argv a = {"winget", "install", "--id", wingetId, "-e", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"};
         a.insert(a.end(), wingetExtra.begin(), wingetExtra.end());
         ok = utils::execArgs(a);
     }
-    if (!ok && !chocoName.empty() && onPath("choco")) ok = utils::execArgs({"choco", "install", "-y", chocoName});
+    if (!ok && onPath("choco")) {
+        Argv a = {"choco", "upgrade", "-y"}; // upgrade also installs what is missing
+        a.insert(a.end(), chocoNames.begin(), chocoNames.end());
+        ok = utils::execArgs(a);
+    }
     refreshPathFromRegistry();
     return ok;
+}
+
+// `yenv update`: the newest version of the Visual Studio 2026 that is used and of CMake.
+static void updateTools() {
+    if (systemPackagesOff() || getenv("CMAKE_GENERATOR") || visualStudio() < 18) return;
+    std::string edition = vsProperty("productId"); // Microsoft.VisualStudio.Product.BuildTools, ...Community
+    edition = edition.substr(edition.rfind('.') + 1);
+    utils::header("Checking for updates of Visual Studio and CMake...");
+    for (const std::string& id : {"Microsoft.VisualStudio." + edition, std::string("Kitware.CMake")}) // a failure only means that there is nothing newer
+        if (onPath("winget")) utils::runArgs({"winget", "upgrade", "--id", id, "-e", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"});
+    if (!onPath("winget") && onPath("choco")) utils::runArgs({"choco", "upgrade", "-y", "--only-upgrade-installed", "visualstudio2026buildtools", "cmake"});
+    refreshPathFromRegistry();
 }
 
 // The folder of an OpenSSL install with headers and import libraries (a folder with only headers does not count).
@@ -341,8 +398,7 @@ static bool haveOpenSSL() { return !opensslRoot().empty(); }
 
 // Installs what `keys` need and is missing. False only when something needed could not be installed.
 static bool ensureSystemPackages(std::vector<std::string> keys) {
-    const char* off = getenv("YENV_NO_SYSTEM_PACKAGES");
-    if (off && *off && std::string(off) != "0") return true;
+    if (systemPackagesOff()) return true;
     static std::set<std::string> done; // once per run
     keys.insert(keys.begin(), "tools");
     std::vector<std::string> todo;
@@ -350,22 +406,32 @@ static bool ensureSystemPackages(std::vector<std::string> keys) {
     if (todo.empty()) return true;
     bool needTools = std::find(todo.begin(), todo.end(), "tools") != todo.end() && (!onPath("git") || !onPath("cmake") || !haveCompiler());
 #ifdef _WIN32
-    if (needTools) {
-        utils::header("Installing build tools (git, CMake, Visual Studio C++ Build Tools)...");
-        if (!onPath("git")) wingetOrChoco("Git.Git", "git");
-        if (!onPath("cmake")) wingetOrChoco("Kitware.CMake", "cmake");
-        if (!haveCompiler())
-            wingetOrChoco("Microsoft.VisualStudio.2022.BuildTools", "visualstudio2022buildtools",
+    // The compiler CI builds with: Visual Studio 2026, and a CMake that knows it. With CMAKE_GENERATOR set the compiler is the user's own choice.
+    const bool newest = todo[0] == "tools" && !getenv("CMAKE_GENERATOR") && (visualStudio() < 18 || !cmakeKnows2026());
+    if (needTools || newest) {
+        const int had = visualStudio();
+        utils::header("Installing build tools...");
+        if (!onPath("git")) wingetOrChoco("Git.Git", {"git"});
+        // an older CMake that winget knows is upgraded; for one that it does not know the installer (wix) puts a second one into Program Files
+        for (const Argv& kind : {Argv{}, Argv{"--installer-type", "wix"}})
+            if (!onPath("cmake") || (newest && !cmakeKnows2026())) wingetOrChoco("Kitware.CMake", {"cmake"}, kind);
+        if (!haveCompiler() || (newest && had < 18)) {
+            utils::info("Visual Studio 2026 C++ Build Tools: a few GB, this takes a while.");
+            if (had > 0) utils::info("The older Visual Studio stays as it is. To build with it instead, set YENV_NO_SYSTEM_PACKAGES=1.");
+            wingetOrChoco("Microsoft.VisualStudio.BuildTools", {"visualstudio2026buildtools", "visualstudio2026-workload-vctools"},
                           {"--override", "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"});
+        }
         if (!onPath("git") || !onPath("cmake") || !haveCompiler()) {
             utils::error("Git, CMake and the Visual Studio C++ Build Tools are needed; install them (winget or choco was not able to) and open a new terminal.");
             return false;
         }
+        if (newest && (visualStudio() < 18 || !cmakeKnows2026()))
+            utils::warn("Could not get Visual Studio 2026 (C++ Build Tools) with CMake 4.2 or newer; going on with the compiler that is here.");
     }
     for (const auto& k : todo)
         if ((k == "lib:crypto" || k == "lib:httplib") && !haveOpenSSL()) {
             utils::header("Installing OpenSSL (needed by " + k.substr(4) + ")...");
-            if (!wingetOrChoco("ShiningLight.OpenSSL.Dev", "openssl") || !haveOpenSSL()) {
+            if (!wingetOrChoco("ShiningLight.OpenSSL.Dev", {"openssl"}) || !haveOpenSSL()) {
                 utils::error("OpenSSL 3 with headers is needed: install it (https://slproweb.com/products/Win32OpenSSL.html) or set OPENSSL_ROOT_DIR.");
                 return false;
             }
@@ -564,6 +630,27 @@ static bool ensureHeaderDeps(const std::string& dir, Argv& cfg) {
 }
 
 static bool cmakeBuild(const std::string& dir, const Argv& extra = {}) {
+#ifdef _WIN32
+    // A build folder stays with the Visual Studio it was made with (so do the projects below its _deps): a newer one starts a new folder.
+    // The old one waits next to it until the new build is good: `ymm -t` needs it.
+    std::ifstream cache(dir + "/build/CMakeCache.txt");
+    const std::string key = "CMAKE_GENERATOR:INTERNAL=Visual Studio ";
+    std::string line;
+    bool older = false;
+    while (std::getline(cache, line)) older = older || (line.rfind(key, 0) == 0 && atoi(line.c_str() + key.size()) < visualStudio());
+    cache.close();
+    if (older && !getenv("CMAKE_GENERATOR") && cmakeKnows2026()) {
+        const fs::path build = dir + "/build", old = dir + "/build.old";
+        std::error_code ec;
+        fs::remove_all(old, ec);
+        fs::rename(build, old, ec);
+        if (ec) { utils::error("Cannot move " + build.string() + " (is a program from it running?): " + ec.message()); return false; }
+        const bool ok = cmakeBuild(dir, extra);
+        if (!ok) { fs::remove_all(build, ec); fs::rename(old, build, ec); }
+        fs::remove_all(old, ec);
+        return ok;
+    }
+#endif
     utils::info("Configuring CMake...");
     Argv cfg = {"cmake", "-S", dir, "-B", dir + "/build", "-DCMAKE_BUILD_TYPE=Release"};
     cfg.insert(cfg.end(), extra.begin(), extra.end());
@@ -581,6 +668,18 @@ static bool cmakeBuild(const std::string& dir, const Argv& extra = {}) {
 
 // Copy each file next to its destination, then rename over it (a running binary is never overwritten in place).
 using FileList = std::vector<std::pair<fs::path, fs::path>>;
+#ifdef _WIN32
+// A free name for a file that a running program still holds; main.cpp removes *.old at the next start.
+static fs::path asideName(const fs::path& p) {
+    std::error_code ec;
+    for (int i = 0;; i++) {
+        fs::path old = p;
+        old += (i ? "." + std::to_string(i) : std::string()) + ".old";
+        fs::remove(old, ec);
+        if (!fs::exists(old, ec)) return old;
+    }
+}
+#endif
 static bool placeFiles(const FileList& files) {
     for (const auto& [from, to] : files) {
         std::error_code ec;
@@ -591,9 +690,7 @@ static bool placeFiles(const FileList& files) {
 #ifdef _WIN32
         if (ec) { // a running .exe (yenv itself, an open ymm-lsp) cannot be replaced, but it can be moved aside
             std::error_code e2;
-            fs::path old = to; old += ".old";
-            fs::remove(old, e2);
-            fs::rename(to, old, e2);
+            fs::rename(to, asideName(to), e2);
             if (!e2) { ec.clear(); fs::rename(tmp, to, ec); }
         }
 #endif
@@ -693,7 +790,7 @@ static void installDocs(const std::string& tc) {
     try {
         std::string docsSrc = tc + "/docs";
         if (fs::exists(docsSrc)) {
-            fs::path manDest = fs::path(G()).parent_path() / "Documents" / "y_lang_docs";
+            fs::path manDest = docsDir();
             fs::create_directories(manDest);
             for (const auto& entry : fs::directory_iterator(docsSrc))
                 fs::copy(entry.path(), manDest / entry.path().filename(), fs::copy_options::recursive | fs::copy_options::overwrite_existing);
@@ -737,10 +834,14 @@ bool installYmm(const std::string& refIn) {
     record("ymm", ref, headHash(tc));
 
     utils::success("Ymm installed successfully!");
-    utils::info("Make sure to add " + G() + "/bin to your PATH environment variable.");
 #ifdef _WIN32
-    std::cout << utils::YELLOW << "[Environment]::SetEnvironmentVariable(\"Path\", [Environment]::GetEnvironmentVariable(\"Path\", \"User\") + \";" << G() << "/bin\", \"User\")  # PowerShell\n" << utils::RESET;
+    if (!onPath("ymm")) {
+        const std::string bin = fs::path(G() + "/bin").make_preferred().string();
+        utils::info("Add " + bin + " to your PATH and open a new terminal:");
+        std::cout << utils::YELLOW << "[Environment]::SetEnvironmentVariable(\"Path\", [Environment]::GetEnvironmentVariable(\"Path\", \"User\") + \";" << bin << "\", \"User\")  # PowerShell\n" << utils::RESET;
+    }
 #else
+    utils::info("Make sure to add " + G() + "/bin to your PATH environment variable.");
     std::cout << utils::YELLOW << "export PATH=\"$HOME/.yenv/bin:$PATH\"\n" << utils::RESET;
 #endif
     return true;
@@ -955,6 +1056,12 @@ bool installLibrary(const std::string& name, const std::string& refIn, const std
     if (kind.empty()) kind = man.value("kind", "cpp");
     if (version.empty()) version = man.value("version", "");
 
+#ifdef _WIN32
+    if (kind == "cpp") { // a DLL must know every symbol when it is linked, and ymm.exe offers none: minutes of building would end in LNK2019
+        utils::error(name + " is a C++ library, and those do not work on Windows yet. ymm itself does, and so do libraries written in y--.");
+        return false;
+    }
+#endif
     if (kind == "cpp") {
         int have = toolchainAbi(), want = man.value("abi", 0);
         std::vector<int> ok;
@@ -1037,26 +1144,19 @@ bool installLsp(const std::string& refIn) {
 
 // ---------------------------------------------------------------- editors
 static bool onPath(const std::string& prog) {
+#ifdef _WIN32
+    return utils::findsProgram(prog); // not std::filesystem: winget is an app execution alias, which is no file for it
+#else
     const char* p = getenv("PATH");
     if (!p) return false;
     std::stringstream ss(p);
     std::string d;
-#ifdef _WIN32
-    const char sep = ';';
-#else
-    const char sep = ':';
-#endif
-#ifdef _WIN32
-    const std::vector<std::string> names = {prog + ".exe", prog + ".cmd", prog + ".bat"}; // VS Code's `code` is code.cmd
-#else
-    const std::vector<std::string> names = {prog};
-#endif
-    while (std::getline(ss, d, sep)) {
+    while (std::getline(ss, d, ':')) {
         std::error_code ec;
-        for (const auto& n : names)
-            if (!d.empty() && fs::is_regular_file(fs::path(d) / n, ec)) return true;
+        if (!d.empty() && fs::is_regular_file(fs::path(d) / prog, ec)) return true;
     }
     return false;
+#endif
 }
 
 static std::string editorVersion(const fs::path& repo) {
@@ -1520,7 +1620,7 @@ int handleBuild(const std::vector<std::string>& args_in) {
 
     int res = utils::runArgs(cmd);
     if (res != 0) {
-        utils::error("Build failed with code " + std::to_string(res));
+        utils::error("Build failed with code " + codeText(res));
         if (buildMode == "native") utils::info("A program the native compiler does not take yet can be built as bytecode: yenv build release");
         return res;
     }
@@ -1576,7 +1676,7 @@ int handleRun(const std::vector<std::string>& args_in) {
 
     int res = utils::runArgs(cmd);
     if (res != 0) {
-        utils::error("Process exited with code " + std::to_string(res));
+        utils::error("Process exited with code " + codeText(res));
     } else {
         utils::success("Process completed.");
     }
@@ -1621,6 +1721,8 @@ static const char* kHelp[][2] = {
 "\n"
 "Updates every installed component (ymm, kit, libraries, lsp, editors, yenv), or only the named ones,\n"
 "following each component's stored branch. Components already at the remote commit are skipped.\n"
+"On Windows 'yenv update' without a name also updates Visual Studio and CMake (winget or choco), and rebuilds\n"
+"ymm when the compiler changed. YENV_NO_SYSTEM_PACKAGES=1 turns that off.\n"
 "If ymm changed, installed libraries are rebuilt against it; if the kit changed, libraries are rebuilt."},
 {"outdated",
 "Usage: yenv outdated   (alias: yenv check)\n"
@@ -1637,7 +1739,8 @@ static const char* kHelp[][2] = {
 "Installs what a fresh machine needs to build the parts: git, cmake and a C++ compiler always, and the\n"
 "development packages of each named part (ymm, raylib, sdl3, crypto, httplib, ...; 'all' for every one).\n"
 "Linux: apt, dnf, pacman or zypper through sudo; macOS: brew (and xcode-select for the compiler); Windows:\n"
-"winget or choco. 'yenv install' does this by itself before each build; YENV_NO_SYSTEM_PACKAGES=1 turns it off."},
+"winget or choco (Visual Studio 2026 C++ Build Tools, next to an older Visual Studio, and CMake 4.2 or newer).\n"
+"'yenv install' does this by itself before each build; YENV_NO_SYSTEM_PACKAGES=1 turns it off."},
 {"init", "Usage: yenv init <name>\n\nCreates a new project folder with src/main.ymm and ymm.json."},
 {"uninstall",
 "Usage: yenv uninstall <component>...   (alias: yenv remove)\n"
@@ -1966,6 +2069,15 @@ int handleUpdate(const std::vector<std::string>& args) {
     for (const auto& w : want)
         if (std::find(keys.begin(), keys.end(), w) == keys.end()) { utils::error("Not installed: " + display(w)); return 1; }
     for (const auto& k : keys) if (want.empty() || std::find(want.begin(), want.end(), k) != want.end()) todo.push_back(k);
+    bool compilerChanged = false;
+#ifdef _WIN32
+    if (want.empty() && !todo.empty()) { // the compiler and CMake belong to an update, also when nothing else is new
+        const std::string before = vsProperty("installationVersion");
+        if (!ensureSystemPackages({})) return 1;
+        updateTools();
+        compilerChanged = vsProperty("installationVersion") != before;
+    }
+#endif
 
     utils::header("Checking for updates...");
     bool failed = false, updated = false, kitChanged = false, ymmChanged = false;
@@ -1973,8 +2085,8 @@ int handleUpdate(const std::vector<std::string>& args) {
         std::string b, c;
         installedInfo(k, b, c);
         std::string remote = remoteFor(k, b);
-        // libraries were already rebuilt if ymm changed in this run; a new kit needs a rebuild too
-        bool force = isLib(k) && kitChanged && !ymmChanged;
+        // libraries were already rebuilt if ymm changed in this run; a new kit needs a rebuild too, and a new compiler one of ymm (with them)
+        bool force = (isLib(k) && kitChanged && !ymmChanged) || (k == "ymm" && compilerChanged);
         if (remote.empty()) {
             utils::error("Could not fetch remote commit for " + display(k) + ".");
             failed = true;
@@ -2050,9 +2162,8 @@ static bool removePath(const fs::path& p) {
     fs::remove_all(p, ec);
 #ifdef _WIN32
     if (ec) {
-        fs::path old = p; old += ".old";
         ec.clear();
-        fs::rename(p, old, ec);
+        fs::rename(p, asideName(p), ec);
     }
 #endif
     if (ec) { utils::error("Cannot remove " + p.string() + ": " + ec.message()); return false; }
@@ -2117,7 +2228,7 @@ static bool uninstallOne(const std::string& key) {
             if (f == exeName("ymm") || f == "strictify.ymm" || f.rfind("libylang_core", 0) == 0 || f.rfind("ylang_core", 0) == 0) gone.push_back(e.path());
         }
         gone.push_back(G() + "/ymm_commit.txt"); // written by old versions
-        utils::info("The language docs in " + (fs::path(homeDir()) / "Documents" / "y_lang_docs").string() + " are left alone.");
+        utils::info("The language docs in " + docsDir().string() + " are left alone.");
     } else if (key == "lsp") gone.push_back(bin / exeName("ymm-lsp"));
     else if (key == "yenv") {
         gone.push_back(bin / exeName("yenv"));
@@ -2200,6 +2311,12 @@ int handleDelete(const std::vector<std::string>& args_in) {
         bool holdsIt = !in.empty() && *in.begin() != "..", insideYenv = keep == G() && !out.empty() && *out.begin() != "..";
         if (holdsIt || insideYenv) { utils::error("Refusing to delete " + dir.string() + "."); return 1; }
     }
+#ifdef _WIN32
+    if (auto in = fs::current_path().lexically_relative(dir); !in.empty() && *in.begin() != "..") { // Windows would empty the folder and then refuse to remove it
+        utils::error("The terminal stands in " + dir.string() + ". Leave the folder first (cd ..).");
+        return 1;
+    }
+#endif
     std::string name = dir.filename().string();
     size_t files = 0;
     for (const auto& e : fs::recursive_directory_iterator(dir, fs::directory_options::skip_permission_denied)) if (!e.is_directory()) files++;
