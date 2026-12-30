@@ -29,5 +29,9 @@ if grep -qE 'audio|tui|crypto' ymm.json; then echo "FAIL comments/strings counte
 sed -i.bak 's/"json": "[^"]*"/"json": "v9"/' ymm.json  # -i.bak: GNU and BSD sed
 $NICE "$YENV" build > "$T/out2" 2>&1 || true
 grep -q "wants v9" "$T/out2" && echo "PASS mismatch warning" || { echo "FAIL mismatch warning"; f=1; cat "$T/out2"; }
+echo 'message(FATAL_ERROR "no build here")' > "$T/remotes/broken.cmake"; mk y-lib-ncurses ncurses; cp "$T/remotes/broken.cmake" "$T/remotes/y-lib-ncurses/CMakeLists.txt"; git -C "$T/remotes/y-lib-ncurses" commit -qam broken
+sed -i.bak 's/"v9"/"v0.1.0"/' ymm.json; echo 'import Ncurses' >> src/main.ymm
+$NICE "$YENV" build > "$T/out3" 2>&1 || true
+if grep -q "tries again" "$T/out3" && ! grep -q ncurses ymm.json; then echo "PASS a failed install is not recorded"; else echo "FAIL a failed install is not recorded"; f=1; cat "$T/out3"; fi
 show
 exit $f

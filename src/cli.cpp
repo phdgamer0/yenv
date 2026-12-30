@@ -1474,7 +1474,7 @@ static bool ensureDeps(json& data, bool reinstall) {
         utils::info("Project imports " + lib + ", adding it to ymm.json dependencies.");
         std::string ref = "*";
         if (!libInstalled(lib)) {
-            if (!installLibrary(lib, "")) { utils::warn("Install of " + lib + " failed; recorded as '*' so the next run retries."); ok = false; deps[lib] = "*"; changed = true; continue; }
+            if (!installLibrary(lib, "")) { utils::warn("Install of " + lib + " failed; the next run tries again."); ok = false; continue; } // not written to ymm.json: the entry would stay after the import is gone, and every later run would fail
         }
         std::string b, c, how;
         installedInfo("lib:" + lib, b, c);
