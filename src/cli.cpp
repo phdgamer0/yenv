@@ -228,6 +228,7 @@ static std::string remoteHead(const std::string& url, const std::string& ref) {
 // One yenv at a time changes ~/.yenv: two builds in the same folder destroy each other's files, and a library of 0 bytes counts as up to date for make.
 // Held while the outermost of these objects lives; the system frees it when the process ends in any way.
 class HomeLock {
+    const bool held;
     inline static int depth = 0;
 #ifdef _WIN32
     inline static HANDLE h = INVALID_HANDLE_VALUE;
@@ -245,8 +246,9 @@ class HomeLock {
     static void drop() { if (fd >= 0) close(fd); fd = -1; }
 #endif
 public:
-    HomeLock() {
-        if (depth++) return;
+    // create = false (a command whose input is not checked yet): no ~/.yenv, no lock; the first step that writes there takes it
+    explicit HomeLock(bool create = true) : held(create || fs::exists(utils::getGlobalDir())) {
+        if (!held || depth++) return;
         utils::createDir(utils::getGlobalDir());
         const fs::path p = fs::path(utils::getGlobalDir()) / ".lock";
         for (bool first = true; !take(p, first); first = false) {
@@ -254,7 +256,7 @@ public:
             std::this_thread::sleep_for(std::chrono::milliseconds(300));
         }
     }
-    ~HomeLock() { if (--depth == 0) drop(); }
+    ~HomeLock() { if (held && --depth == 0) drop(); }
     HomeLock(const HomeLock&) = delete;
     HomeLock& operator=(const HomeLock&) = delete;
 };
@@ -2423,15 +2425,15 @@ int run(int argc, char** argv) {
     }
 
     try {
-        if (command == "install") { HomeLock lock; return handleInstall(args); }
-        if (command == "uninstall" || command == "remove") { HomeLock lock; return handleUninstall(args); }
+        if (command == "install") { HomeLock lock(false); return handleInstall(args); }
+        if (command == "uninstall" || command == "remove") { HomeLock lock(false); return handleUninstall(args); }
         if (command == "delete") return handleDelete(args);
         if (command == "init") return handleInit(args);
         if (command == "build") return handleBuild(args);
         if (command == "export") return handleExport(args);
         if (command == "run") return handleRun(args);
         if (command == "submit" || command == "publish") return handleSubmit(args);
-        if (command == "update") { HomeLock lock; return handleUpdate(args); }
+        if (command == "update") { HomeLock lock(false); return handleUpdate(args); }
         if (command == "outdated" || command == "check") return handleOutdated(args);
         if (command == "list") return handleList(args);
         if (command == "deps") {
