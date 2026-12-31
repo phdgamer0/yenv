@@ -675,7 +675,12 @@ static bool cmakeBuild(const std::string& dir, const Argv& extra = {}) {
     // bare --parallel means unlimited jobs with make, which runs CI runners out of memory
     unsigned jobs = std::max(1u, std::thread::hardware_concurrency());
     if (const char* j = getenv("YENV_JOBS")) { int n = atoi(j); if (n >= 1 && n <= 256) jobs = n; }
-    if (!utils::execArgs({"cmake", "--build", dir + "/build", "--config", "Release", "--parallel", std::to_string(jobs)})) {
+    Argv build = {"cmake", "--build", dir + "/build", "--config", "Release", "--parallel", std::to_string(jobs)};
+#ifdef _WIN32
+    // The file tracking of Visual Studio 2022 loses paths with letters outside ASCII (a user name): a changed header rebuilt nothing, and the libraries stayed old.
+    if (visualStudio() < 18 && std::any_of(dir.begin(), dir.end(), [](unsigned char c) { return c > 127; })) build.push_back("--clean-first");
+#endif
+    if (!utils::execArgs(build)) {
         utils::error("Compilation failed.");
         return false;
     }
