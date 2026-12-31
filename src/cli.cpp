@@ -1,5 +1,7 @@
 #include <algorithm>
 #include <array>
+#include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <map>
 #include <set>
@@ -23,6 +25,8 @@
 #include <windows.h>
 #include <shlobj.h>
 #else
+#include <fcntl.h>
+#include <sys/file.h>
 #include <unistd.h>
 #endif
 
@@ -221,9 +225,44 @@ static std::string remoteHead(const std::string& url, const std::string& ref) {
     return !head.empty() ? head : (!peeled.empty() ? peeled : tag);
 }
 
+// One yenv at a time changes ~/.yenv: two builds in the same folder destroy each other's files, and a library of 0 bytes counts as up to date for make.
+// Held while the outermost of these objects lives; the system frees it when the process ends in any way.
+class HomeLock {
+    inline static int depth = 0;
+#ifdef _WIN32
+    inline static HANDLE h = INVALID_HANDLE_VALUE;
+    static bool take(const fs::path& p, bool) {
+        h = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        return h != INVALID_HANDLE_VALUE || GetLastError() != ERROR_SHARING_VIOLATION; // another error (a folder that cannot be written) speaks for itself later
+    }
+    static void drop() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); h = INVALID_HANDLE_VALUE; }
+#else
+    inline static int fd = -1;
+    static bool take(const fs::path& p, bool first) {
+        if (first) fd = open(p.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+        return fd < 0 || flock(fd, LOCK_EX | LOCK_NB) == 0 || errno != EWOULDBLOCK;
+    }
+    static void drop() { if (fd >= 0) close(fd); fd = -1; }
+#endif
+public:
+    HomeLock() {
+        if (depth++) return;
+        utils::createDir(utils::getGlobalDir());
+        const fs::path p = fs::path(utils::getGlobalDir()) / ".lock";
+        for (bool first = true; !take(p, first); first = false) {
+            if (first) utils::info("Another yenv is changing " + utils::getGlobalDir() + "; waiting for it...");
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        }
+    }
+    ~HomeLock() { if (--depth == 0) drop(); }
+    HomeLock(const HomeLock&) = delete;
+    HomeLock& operator=(const HomeLock&) = delete;
+};
+
 // Clone if absent, then fetch ref (branch, tag or default) and check it out detached.
 // A branch is followed by fetching it again, so there is no merge and no local branch to clash with.
 static bool syncRepo(const std::string& dir, const std::string& url, const std::string& ref) {
+    HomeLock lock;
     if (!utils::isValidRef(ref.empty() ? "HEAD" : ref)) { utils::error("Invalid git ref: " + ref); return false; }
     std::error_code ec;
     if (!fs::exists(dir, ec)) {
@@ -646,6 +685,7 @@ static bool ensureHeaderDeps(const std::string& dir, Argv& cfg) {
 }
 
 static bool cmakeBuild(const std::string& dir, const Argv& extra = {}) {
+    HomeLock lock;
 #ifdef _WIN32
     // A build folder stays with the Visual Studio it was made with (so do the projects below its _deps): a newer one starts a new folder.
     // The old one waits next to it until the new build is good: `ymm -t` needs it.
@@ -1046,6 +1086,7 @@ static bool libInstalled(const std::string& name);
 // refIn: a version of the index, a tag, a branch or a commit. Without one an index library gets its newest version
 // and keeps following the index on `yenv update`.
 bool installLibrary(const std::string& name, const std::string& refIn, const std::string& urlIn = "", int depth = 0) {
+    HomeLock lock;
     std::string key = "lib:" + name;
     json st = loadState();
     json old = st["components"].contains(key) ? st["components"][key] : json::object();
@@ -2382,15 +2423,15 @@ int run(int argc, char** argv) {
     }
 
     try {
-        if (command == "install") return handleInstall(args);
-        if (command == "uninstall" || command == "remove") return handleUninstall(args);
+        if (command == "install") { HomeLock lock; return handleInstall(args); }
+        if (command == "uninstall" || command == "remove") { HomeLock lock; return handleUninstall(args); }
         if (command == "delete") return handleDelete(args);
         if (command == "init") return handleInit(args);
         if (command == "build") return handleBuild(args);
         if (command == "export") return handleExport(args);
         if (command == "run") return handleRun(args);
         if (command == "submit" || command == "publish") return handleSubmit(args);
-        if (command == "update") return handleUpdate(args);
+        if (command == "update") { HomeLock lock; return handleUpdate(args); }
         if (command == "outdated" || command == "check") return handleOutdated(args);
         if (command == "list") return handleList(args);
         if (command == "deps") {

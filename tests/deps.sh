@@ -33,5 +33,10 @@ echo 'message(FATAL_ERROR "no build here")' > "$T/remotes/broken.cmake"; mk y-li
 sed -i.bak 's/"v9"/"v0.1.0"/' ymm.json; echo 'import Ncurses' >> src/main.ymm
 $NICE "$YENV" build > "$T/out3" 2>&1 || true
 if grep -q "tries again" "$T/out3" && ! grep -q ncurses ymm.json; then echo "PASS a failed install is not recorded"; else echo "FAIL a failed install is not recorded"; f=1; cat "$T/out3"; fi
+if command -v flock > /dev/null; then # two at once: the second waits, else both write the same build folder
+    (flock -x 9; sleep 3; echo first >> "$T/order") 9> "$YENV_HOME/.lock" &
+    sleep 1; $NICE "$YENV" uninstall nothing > "$T/out4" 2>&1 || true; echo second >> "$T/order"; wait
+    if [ "$(tr '\n' ' ' < "$T/order")" = "first second " ] && grep -q "waiting for it" "$T/out4"; then echo "PASS a second yenv waits for the first"; else echo "FAIL a second yenv waits for the first"; f=1; cat "$T/out4"; fi
+fi
 show
 exit $f
