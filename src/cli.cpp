@@ -518,8 +518,9 @@ static json readJsonFile(const fs::path& p);
 // A library's ylib.json may list "header_deps": header-only libraries (Boost for httplib) that it needs and that no
 // package manager call should have to provide. Each entry:
 //   {"name": "boost", "version_file": "boost/version.hpp", "version_macro": "BOOST_VERSION", "min": "1.83.0",
-//    "env": "BOOST_ROOT", "url": "https://...tar.bz2", "sha256": "<64 hex>", "pin": "1.92.0",
+//    "env": "BOOST_ROOT", "url": "https://...tar.gz", "sha256": "<64 hex>", "pin": "1.92.0",
 //    "member": "boost_1_92_0/boost", "root": "boost_1_92_0", "cmake_var": "YHTTP_BOOST_ROOT"}
+//    (.tar.gz, not .tar.bz2: the tar of Windows before 2025 waits for ever on one)
 // A system copy that is new enough is used (BOOST_ROOT, /usr/include, /usr/local/include, brew's, MacPorts', C:/local/boost_*, C:/Boost);
 // otherwise the pinned archive is downloaded (https or file), its SHA-256 is checked, and only `member` is unpacked into
 // ~/.yenv/deps/<name>-<pin>/. The same version rule (min) is in the library's CMake, so a build outside yenv checks the same.
@@ -617,9 +618,18 @@ static std::string ensureHeaderDep(const json& d, std::string& cmakeArg) {
         utils::error("The checksum of the " + name + " archive is wrong (got " + (got.empty() ? "none" : got) + ", wanted " + sha + "); not used.");
         return "";
     }
-    bool ok = utils::execArgs({"tar", "-xf", arch, "-C", base, member});
+    std::string tar = "tar";
+#ifdef _WIN32
+    // Windows' own tar: the one of Git needs minutes for the many small files
+    if (const char* root = getenv("SystemRoot")) if (fs::exists(std::string(root) + "\\System32\\tar.exe")) tar = std::string(root) + "\\System32\\tar.exe";
+#endif
+    // From inside the folder: Windows' tar does not find a path with letters that its code page lacks (C:\Users\Ağaç)
+    const fs::path before = fs::current_path(ec);
+    fs::current_path(base, ec);
+    bool ok = !ec && utils::execArgs({tar, "-xf", "download.tmp", member});
+    fs::current_path(before, ec);
     fs::remove(arch, ec);
-    if (!ok || !good(top)) { utils::error("Cannot unpack " + name + " (needs a tar that reads bzip2)."); fs::remove_all(base, ec); return ""; }
+    if (!ok || !good(top)) { utils::error("Cannot unpack " + name + " (needs a tar that reads this kind of archive)."); fs::remove_all(base, ec); return ""; }
     if (d.contains("cmake_var")) cmakeArg = "-D" + d["cmake_var"].get<std::string>() + "=" + top;
     return top;
 }
