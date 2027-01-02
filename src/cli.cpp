@@ -2502,7 +2502,16 @@ int handleTest(const std::vector<std::string>& args) {
     std::error_code ec;
     fs::current_path(dir, ec);
     if (ec) { utils::error("Cannot enter " + dir + ": " + ec.message()); return 1; }
-    return utils::runArgs({"bash", "tests/run.sh"});
+    std::string bash = "bash";
+#ifdef _WIN32
+    // a plain "bash" is C:\Windows\System32\bash.exe (WSL) there: take the one of Git for Windows, which yenv needs anyway
+    std::string core; // C:/Program Files/Git/mingw64/libexec/git-core
+    if (utils::captureArgs({"git", "--exec-path"}, core)) {
+        fs::path b = fs::path(core).parent_path().parent_path().parent_path() / "bin" / "bash.exe";
+        if (fs::is_regular_file(b)) bash = b.string();
+    }
+#endif
+    return utils::runArgs({bash, "tests/run.sh"});
 }
 
 int handleDelete(const std::vector<std::string>& args_in) {
