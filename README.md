@@ -101,8 +101,19 @@ An option yenv does not know is an error (`yenv init --help` prints the help); i
 Yenv automatically routes outputs to the `build/` folder.
 - **`yenv build dev`**: Compiles your project into a human-readable bytecode format (`build/main.yb`). Bytecode loads the modules of the project when it runs, so they are copied to `build/` with it (the same for `release`).
 - **`yenv build release`**: Compiles your project into an optimized bytecode format (`build/main.ymc`).
-- **`yenv build native`**: Compiles your project into an executable (`build/<project name>`). It needs a C++ compiler, and the program loads the language core and the imported libraries from `~/.yenv`, so it runs on this machine only.
+- **`yenv build native`**: Compiles your project into an executable (`build/<project name>`, or one per target, see below). It needs a C++ compiler, and the program loads the language core and the imported libraries from `~/.yenv`, so it runs on this machine only.
 - **`yenv export`** (or `yenv build native --static`): The same executable with the core and the libraries linked in, to copy to machines without y--. On Windows it is not available yet (a native program there has the core inside; copy the DLLs of the libraries it imports from `~/.yenv/lib` into the folder of the program, it finds them there). On Linux it needs no shared library at all, unless the project uses `Events`, `extern` blocks or a window/sound library (`raylib`, `sdl3`, `audio`); then Yenv prints what the other machine must have. The first export takes minutes: it compiles the core, and OpenSSL when a library needs it.
+
+A project can have several programs, for example a game and its server. List them in `ymm.json`:
+```json
+"project": {
+    "name": "game",
+    "version": "0.1.0",
+    "entry_point": "src/main.ymm",
+    "targets": { "game": "src/main.ymm", "game-server": "src/serve.ymm" }
+}
+```
+`yenv build` and `yenv export` then build all of them, native programs as `build/<target>`. `--target game-server` takes only that one (repeat it for more). `yenv run` starts the target of `entry_point`, `yenv run native --target game-server --port 80` another one with its arguments.
 
 *You can append any extra flags (e.g., `yenv build dev --my-custom-flag`) and they will be passed straight to the compiler.*
 

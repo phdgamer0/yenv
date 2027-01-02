@@ -92,4 +92,35 @@ expect "exit status of tests/run.sh" 3 "ran-the-tests" "$YENV" test tproj
 ( cd tproj && expect "default folder is the current one" 3 "ran-the-tests" "$YENV" test )
 expect "no tests/run.sh" 1 "No tests/run.sh" "$YENV" test "$D/work/dproj"
 
+echo "== several programs in one project (targets)"
+mkdir -p multi/src; echo 'define function main(): { }' | tee multi/src/main.ymm multi/src/serve.ymm > /dev/null
+multi() { printf '{"project":{"name":"game","version":"0.1.0","entry_point":"src/main.ymm"%s},"dependencies":{}}\n' "$1" > multi/ymm.json; }
+multi ',"targets":["src/main.ymm"]'
+expect "targets must be a table" 1 "project.targets must name the programs" "$YENV" build native multi
+multi ',"targets":{"game":"src/gone.ymm"}'
+expect "a target without its file" 1 "starts in src/gone.ymm, which does not exist" "$YENV" build native multi
+multi ',"targets":{"a-server":"src/serve.ymm","game":"src/main.ymm"}'
+expect "an unknown target" 1 "This project has no target 'nope'. It has: game, a-server" "$YENV" build native multi --target nope
+expect "--target without a name" 1 "--target needs the name" "$YENV" run multi --target
+mkdir -p multi/src/two; cp multi/src/main.ymm multi/src/two/main.ymm
+multi ',"targets":{"b":"src/two/main.ymm","game":"src/main.ymm"}'
+expect "two programs, one bytecode file" 1 "would both write build/main.yb" "$YENV" build dev multi
+multi ',"targets":{"a-server":"src/serve.ymm","game":"src/main.ymm"}'
+if ! command -v cygpath > /dev/null; then # a compiler that only notes what it was asked for: a script, so not on Windows
+  cat > "$HOME/.yenv/bin/ymm" <<'SH'
+#!/bin/sh
+echo "ymm $*"
+while [ $# -gt 0 ]; do [ "$1" = -o ] && { printf '#!/bin/sh\necho "started %s with $*"\n' "$2" > "$2"; chmod +x "$2"; }; shift; done
+SH
+  chmod +x "$HOME/.yenv/bin/ymm"
+  out=$("$YENV" build native multi 2>&1)
+  grep -q "ymm -t src/main.ymm -o build/game" <<<"$out" && grep -q "ymm -t src/serve.ymm -o build/a-server" <<<"$out" && ok "build makes every target" || { bad "build makes every target"; echo "$out" | head -8; }
+  out=$("$YENV" build native multi --target a-server --fast 2>&1)
+  grep -q "src/serve.ymm -o build/a-server --fast" <<<"$out" && ! grep -q "src/main.ymm" <<<"$out" && ok "--target builds only that one" || { bad "--target builds only that one"; echo "$out" | head -8; }
+  expect "run starts the entry point's target" 0 "started build/game with x" "$YENV" run native multi x
+  expect "run --target starts another one" 0 "started build/a-server with --port 1" "$YENV" run native multi --target a-server --port 1
+  expect "run without a mode takes the target's file" 0 "ymm src/serve.ymm y" "$YENV" run multi --target a-server y
+  rm "$HOME/.yenv/bin/ymm"
+fi
+
 echo; echo "$PASS passed, $FAIL failed"; [ "$FAIL" = 0 ]

@@ -1462,6 +1462,45 @@ bool readProject(json& data, std::string& entry, std::string& name) {
     return true;
 }
 
+// One program of a project: what it is called and the file it starts in
+struct Target { std::string name, entry; };
+
+// The programs of the project: "targets": {"<program>": "<file>", ...} in "project", or the entry point alone.
+// The one that starts in the entry point comes first. Prints an error and returns false when the table is wrong.
+static bool readTargets(const json& data, const std::string& entry, const std::string& name, std::vector<Target>& out) {
+    const json& project = data.at("project");
+    if (!project.contains("targets")) { out = {{name, entry}}; return true; }
+    const json& table = project["targets"];
+    if (!table.is_object() || table.empty()) { utils::error("ymm.json: project.targets must name the programs: {\"<program>\": \"src/<file>.ymm\", ...}"); return false; }
+    for (auto& [prog, file] : table.items()) {
+        std::string f = file.is_string() ? file.get<std::string>() : "";
+        if (!utils::isValidName(prog) || f.empty() || f[0] == '-') { utils::error("ymm.json: target '" + prog + "' needs a name of letters, digits, '_' and '-', and the .ymm file it starts in."); return false; }
+        if (!fs::is_regular_file(f)) { utils::error("ymm.json: target '" + prog + "' starts in " + f + ", which does not exist."); return false; }
+        out.insert(f == entry ? out.begin() : out.end(), {prog, f});
+    }
+    return true;
+}
+
+// Takes the "--target <name>" options that stand before anything else out of args and keeps only these targets
+static bool pickTargets(std::vector<std::string>& args, size_t from, std::vector<Target>& targets) {
+    std::vector<Target> picked;
+    while (from < args.size() && (args[from] == "--target" || args[from].rfind("--target=", 0) == 0)) {
+        bool joined = args[from] != "--target";
+        if (!joined && from + 1 >= args.size()) { utils::error("--target needs the name of a program."); return false; }
+        std::string want = joined ? args[from].substr(9) : args[from + 1], names;
+        auto it = std::find_if(targets.begin(), targets.end(), [&](const Target& t) { return t.name == want; });
+        if (it == targets.end()) {
+            for (const auto& t : targets) names += (names.empty() ? "" : ", ") + t.name;
+            utils::error("This project has no target '" + want + "'. It has: " + names);
+            return false;
+        }
+        picked.push_back(*it);
+        args.erase(args.begin() + from, args.begin() + from + (joined ? 1 : 2));
+    }
+    if (!picked.empty()) targets = picked;
+    return true;
+}
+
 static bool wantsHelp(const std::string& cmd, const std::vector<std::string>& args);
 
 // ---------------------------------------------------------------- project dependencies
@@ -1770,6 +1809,32 @@ static void copyModules(const std::string& entry) {
     }
 }
 
+// Builds one program of the project; args are passed to the compiler
+static int buildTarget(const Target& target, const std::string& buildMode, const std::vector<std::string>& args) {
+    utils::header("Building " + target.name + " in " + buildMode + " mode...");
+
+    std::string built = outputOf(buildMode, target.entry, target.name);
+    fs::create_directories("build");
+    utils::Argv cmd = {ymmBinary(), "-c"};
+    if (buildMode == "dev") cmd.push_back("-h");
+    if (buildMode == "native") cmd = {ymmBinary(), "-t"};
+    cmd.push_back(target.entry);
+    if (buildMode == "native") cmd.insert(cmd.end(), {"-o", built});
+    cmd.insert(cmd.end(), args.begin(), args.end());
+
+    int res = utils::runArgs(cmd);
+    if (res != 0) {
+        utils::error("Build of " + target.name + " failed with code " + codeText(res));
+        if (buildMode == "native" && std::find(args.begin(), args.end(), "--static") == args.end()) utils::info("A program the native compiler does not take yet can be built as bytecode: yenv build release");
+        return res;
+    }
+    std::string inCwd = fs::path(built).filename().string(); // `ymm -c` writes next to where it is started
+    if (buildMode != "native" && fs::exists(inCwd)) fs::rename(inCwd, built);
+    if (buildMode != "native") copyModules(target.entry);
+    utils::success("Build completed. Output saved to " + built);
+    return 0;
+}
+
 int handleBuild(const std::vector<std::string>& args_in) {
     if (!args_in.empty() && wantsHelp("build", {args_in[0]})) return 0;
     std::vector<std::string> args = args_in;
@@ -1777,38 +1842,25 @@ int handleBuild(const std::vector<std::string>& args_in) {
 
     json data; std::string entry, name;
     if (!readProject(data, entry, name)) return 1;
-    if (!ensureDeps(data, false)) return 1;
-
-    std::string binPath = ymmBinary();
+    std::vector<Target> targets;
+    if (!readTargets(data, entry, name, targets)) return 1;
 
     std::string buildMode = "dev";
-    size_t argStart = 0;
     if (!args.empty() && isBuildMode(args[0])) {
         buildMode = args[0];
-        argStart = 1;
+        args.erase(args.begin());
     }
+    if (!pickTargets(args, 0, targets)) return 1;
 
-    utils::header("Building " + name + " in " + buildMode + " mode...");
-
-    std::string built = outputOf(buildMode, entry, name);
-    fs::create_directories("build");
-    utils::Argv cmd = {binPath, "-c"};
-    if (buildMode == "dev") cmd.push_back("-h");
-    if (buildMode == "native") cmd = {binPath, "-t"};
-    cmd.push_back(entry);
-    if (buildMode == "native") cmd.insert(cmd.end(), {"-o", built});
-    cmd.insert(cmd.end(), args.begin() + argStart, args.end());
-
-    int res = utils::runArgs(cmd);
-    if (res != 0) {
-        utils::error("Build failed with code " + codeText(res));
-        if (buildMode == "native" && std::find(args.begin(), args.end(), "--static") == args.end()) utils::info("A program the native compiler does not take yet can be built as bytecode: yenv build release");
-        return res;
+    std::map<std::string, std::string> writes; // bytecode is named after the file, so two programs may want the same name
+    for (const auto& t : targets) {
+        std::string out = outputOf(buildMode, t.entry, t.name);
+        if (!writes.emplace(out, t.name).second) { utils::error("The targets '" + writes[out] + "' and '" + t.name + "' would both write " + out + ". Give their files different names, or build one with --target."); return 1; }
     }
-    std::string inCwd = fs::path(built).filename().string(); // `ymm -c` writes next to where it is started
-    if (buildMode != "native" && fs::exists(inCwd)) fs::rename(inCwd, built);
-    if (buildMode != "native") copyModules(entry);
-    utils::success("Build completed. Output saved to " + built);
+    if (!ensureDeps(data, false)) return 1;
+
+    for (const auto& t : targets)
+        if (int res = buildTarget(t, buildMode, args)) return res;
     return 0;
 }
 
@@ -1828,7 +1880,8 @@ int handleRun(const std::vector<std::string>& args_in) {
 
     json data; std::string entry, name;
     if (!readProject(data, entry, name)) return 1;
-    if (!ensureDeps(data, false)) return 1;
+    std::vector<Target> targets;
+    if (!readTargets(data, entry, name, targets)) return 1;
 
     std::string binPath = ymmBinary();
 
@@ -1838,13 +1891,16 @@ int handleRun(const std::vector<std::string>& args_in) {
         runMode = args[0];
         argStart = 1;
     }
+    if (!pickTargets(args, argStart, targets)) return 1;
+    if (!ensureDeps(data, false)) return 1;
+    const Target target = targets[0];
 
-    std::string targetFile = entry;
+    std::string targetFile = target.entry;
     if (runMode != "default") {
-        targetFile = outputOf(runMode, entry, name);
+        targetFile = outputOf(runMode, target.entry, target.name);
         if (outdatedBuild(targetFile)) {
             utils::info(targetFile + (fs::exists(targetFile) ? " is older than the sources." : " not found.") + " Building it first...");
-            int rc = handleBuild({runMode});
+            int rc = buildTarget(target, runMode, {});
             if (rc != 0) return rc;
         }
     }
@@ -1940,27 +1996,32 @@ static const char* kHelp[][2] = {
 "Deletes a project (a folder with a ymm.json) with everything in it. It cannot be undone, so it asks for the\n"
 "folder's name; --yes skips the question."},
 {"build",
-"Usage: yenv build [dev|release|native] [path] [compiler args...]\n"
+"Usage: yenv build [dev|release|native] [path] [--target <name>]... [compiler args...]\n"
 "\n"
-"Compiles the project entry point into build/ (default: dev).\n"
+"Compiles the programs of the project into build/ (default: dev).\n"
 "  dev       readable bytecode, build/<entry>.yb\n"
 "  release   bytecode, build/<entry>.ymc\n"
-"  native    an executable, build/<project name>. Needs a C++ compiler. The program\n"
+"  native    an executable, build/<program name>. Needs a C++ compiler. The program\n"
 "            loads the language core (and the libraries it imports) from ~/.yenv, so it runs on this machine only.\n"
-"            With --static they are linked in, see 'yenv export --help'."},
-{"export",
-"Usage: yenv export [path]   (the same as: yenv build native --static)\n"
+"            With --static they are linked in, see 'yenv export --help'.\n"
 "\n"
-"Builds build/<project name>, one executable with the language core and the imported libraries linked in, to copy\n"
+"A project has one program, named like the project, unless ymm.json lists more of them in \"project\":\n"
+"  \"targets\": {\"game\": \"src/main.ymm\", \"game-server\": \"src/serve.ymm\"}\n"
+"Then all of them are built; --target <name> builds only that one (it can be given several times)."},
+{"export",
+"Usage: yenv export [path] [--target <name>]...   (the same as: yenv build native --static)\n"
+"\n"
+"Builds build/<program name>, one executable with the language core and the imported libraries linked in, to copy\n"
 "to machines without y--. On Linux such a program needs no shared library at all, unless it uses Events, extern\n"
 "blocks or a library that opens windows or sound (raylib, sdl3, audio); then the last line names what the other\n"
 "machine must have. The first export compiles the core (and OpenSSL, if a library uses it) and takes minutes.\n"
 "Not available on Windows yet: a native program there loads the libraries it imports (DLLs) from ~/.yenv/lib."},
 {"run",
-"Usage: yenv run [dev|release|native] [path] [program args...]\n"
+"Usage: yenv run [dev|release|native] [path] [--target <name>] [program args...]\n"
 "\n"
 "Runs the project (default: from source). With a mode it runs the file of that build, which is made first when\n"
-"it is missing or older than the sources."},
+"it is missing or older than the sources. A project with several targets runs the one that starts in entry_point;\n"
+"--target <name>, before the arguments of the program, runs another one."},
 };
 
 void printHelp() {
