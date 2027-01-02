@@ -925,6 +925,21 @@ bool installYmm(const std::string& refIn) {
 // ---------------------------------------------------------------- library index and manifest
 // The index is the git repository y-lib-index (libs/<name>.json: repo URL, kind, versions -> tag, commit, ABI list),
 // cloned to ~/.yenv/index. YENV_INDEX_URL replaces its URL. A library manifest is ylib.json in the library's root.
+// Parses a JSON file the user wrote (ylib.json, ymm.json). On a syntax error the reason names the file, line, column and what was expected.
+static bool parseJsonFile(const fs::path& p, json& out, std::string& why) {
+    std::ifstream f(p);
+    std::stringstream ss; ss << f.rdbuf();
+    try { out = json::parse(ss.str()); return true; }
+    catch (const json::parse_error& e) {
+        std::string m = e.what();
+        size_t br = m.find("] "); // "[json.exception.parse_error.101] parse error at line 1, column 30: ..."
+        if (m.rfind("[json.", 0) == 0 && br != std::string::npos) m = m.substr(br + 2);
+        if (m.rfind("parse error at ", 0) == 0) m = m.substr(15);
+        why = p.string() + ": invalid JSON at " + m;
+        return false;
+    } catch (const std::exception& e) { why = p.string() + ": " + e.what(); return false; }
+}
+
 static json readJsonFile(const fs::path& p) {
     std::error_code ec;
     if (!fs::is_regular_file(p, ec)) return json();
@@ -1087,6 +1102,38 @@ static bool libInstalled(const std::string& name);
 // name: the library name (or the name derived from a URL); urlIn: a git URL to install from (skips the index).
 // refIn: a version of the index, a tag, a branch or a commit. Without one an index library gets its newest version
 // and keeps following the index on `yenv update`.
+// `yenv install file:///path` takes the last commit of that repository; edits that are not committed are not installed.
+static void warnUncommitted(const std::string& url) {
+    if (url.rfind("file://", 0) != 0) return;
+    std::string path = url.substr(7);
+#ifdef _WIN32
+    if (path.size() > 2 && path[0] == '/' && path[2] == ':') path = path.substr(1); // file:///C:/x
+#endif
+    std::string out;
+    if (!fs::is_directory(path) || !utils::captureArgs({"git", "-C", path, "status", "--porcelain"}, out) || out.empty()) return;
+    std::stringstream ss(out);
+    std::string line, names;
+    int n = 0;
+    while (std::getline(ss, line)) {
+        if (line.size() < 4) continue;
+        if (++n <= 5) names += (names.empty() ? "" : ", ") + line.substr(3);
+    }
+    if (n > 0) utils::warn("The working tree " + path + " has uncommitted changes that are NOT installed (" + names + (n > 5 ? ", and " + std::to_string(n - 5) + " more" : "") + "). Commit them first.");
+}
+
+// Number of C++ sources of a library, to tell the user that the build takes a while.
+static int countSources(const std::string& dir) {
+    int n = 0;
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
+        std::string nm = it->path().filename().string();
+        if (it->is_directory(ec) && (nm == "build" || nm == ".git" || nm == "_deps")) { it.disable_recursion_pending(); continue; }
+        std::string e = it->path().extension().string();
+        if (it->is_regular_file(ec) && (e == ".cpp" || e == ".cc" || e == ".cxx" || e == ".c")) n++;
+    }
+    return n;
+}
+
 bool installLibrary(const std::string& name, const std::string& refIn, const std::string& urlIn = "", int depth = 0) {
     HomeLock lock;
     std::string key = "lib:" + name;
@@ -1117,7 +1164,17 @@ bool installLibrary(const std::string& name, const std::string& refIn, const std
     Rollback rb(srcDir(key));
     if (!syncRepo(srcDir(key), url, ref)) return false;
     std::string src = srcDir(key);
-    json man = readJsonFile(src + "/ylib.json");
+    json man;
+    if (fs::is_regular_file(src + "/ylib.json")) {
+        std::string why;
+        if (!parseJsonFile(src + "/ylib.json", man, why)) { utils::error(why); return false; }
+    }
+    // the commit that is installed, and for a folder on this machine whether the working tree has more than that commit
+    {
+        std::string head = headHash(src);
+        utils::info("Installing commit " + head.substr(0, 10) + " of " + url);
+        warnUncommitted(url);
+    }
     if (!man.is_object()) {
         if (!fs::exists(src + "/CMakeLists.txt")) { utils::error("The repository has neither ylib.json nor a CMakeLists.txt: not a y-- library."); return false; }
         utils::warn("No ylib.json in the repository (a library from before manifests): building it as a C++ library.");
@@ -1154,6 +1211,10 @@ bool installLibrary(const std::string& name, const std::string& refIn, const std
             if (lowerStr(dep) == lowerStr(name) || !utils::isValidName(dep)) continue;
             std::string r = req.is_string() ? req.get<std::string>() : "*";
             if (!libInstalled(lowerStr(dep))) {
+                if (!indexEntry(lowerStr(dep)).is_object() && !readJsonFile(indexDir() + "/libs/" + lowerStr(dep) + ".json").is_object()) {
+                    utils::error(name + " needs " + dep + ": install " + dep + " first (yenv install file://<path of y-lib-" + lowerStr(dep) + ">, or a git URL), then install " + name + " again.");
+                    return false;
+                }
                 utils::info(name + " needs " + dep + (r == "*" ? "" : " " + r) + ", installing it first.");
                 if (!installLibrary(lowerStr(dep), "", "", depth + 1)) return false;
             } else {
@@ -1172,6 +1233,7 @@ bool installLibrary(const std::string& name, const std::string& refIn, const std
         return true;
     }
     FileList files;
+    utils::info("Building " + std::to_string(countSources(src)) + " source files of " + name + ", this can take some minutes.");
     if (!buildLib(name, ref, false, files, commit)) return false;
     manifestFiles(name, src, man, files);
     if (!placeFiles(files)) return false;
@@ -1383,9 +1445,8 @@ bool readProject(json& data, std::string& entry, std::string& name) {
         utils::error("No ymm.json found in the current directory.");
         return false;
     }
+    { std::string why; if (!parseJsonFile("ymm.json", data, why)) { utils::error(why); return false; } }
     try {
-        std::ifstream f("ymm.json");
-        data = json::parse(f);
         entry = data.at("project").at("entry_point").get<std::string>();
         name = data.at("project").at("name").get<std::string>();
     } catch (const json::exception& e) {
@@ -1490,6 +1551,35 @@ static std::set<std::string> scanImportedLibs() {
     return libs;
 }
 
+// `import "x.ymm"` and `import A from "x.ymm"` in the project: a file of the project needs nothing; a module that an installed
+// ymm library provides (lib/ymm/<x>) is a dependency; anything else cannot be recorded and is reported.
+static void scanFileImports(std::set<std::string>& ymmLibs, std::vector<std::string>& unresolved) {
+    std::set<std::string> have;
+    std::vector<fs::path> files;
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(".", fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
+        std::string n = it->path().filename().string();
+        if (it->is_directory(ec) && (n == "build" || (n.size() > 1 && n[0] == '.'))) { it.disable_recursion_pending(); continue; }
+        if (it->is_regular_file(ec) && it->path().extension() == ".ymm") { files.push_back(it->path()); have.insert(it->path().filename().string()); }
+    }
+    static const std::regex re(R"re((?:^|[^A-Za-z0-9_])import\s+(?:[A-Za-z_*][\w\s,*]*\s+from\s+)?"([^"\n]+\.ymm)")re");
+    for (const auto& f : files) {
+        std::ifstream in(f);
+        std::stringstream ss; ss << in.rdbuf();
+        std::string t = ss.str(), src;
+        for (size_t i = 0; i < t.size();) { // drop "~" comments; strings stay (the import path is one)
+            if (t[i] == '~') { while (i < t.size() && t[i] != '\n') i++; } else src += t[i++];
+        }
+        for (std::sregex_iterator it(src.begin(), src.end(), re), end; it != end; ++it) {
+            std::string path = (*it)[1], base = fs::path(path).filename().string(), stem = fs::path(path).stem().string();
+            std::error_code e2;
+            if (fs::exists(f.parent_path() / path, e2) || have.count(base)) continue;
+            if (utils::isValidName(stem) && fs::is_directory(fs::path(utils::getGlobalDir()) / "lib" / "ymm" / stem, e2)) ymmLibs.insert(stem);
+            else unresolved.push_back(f.string() + ": import \"" + path + "\"");
+        }
+    }
+}
+
 static bool libInstalled(const std::string& name) {
     std::string b, c;
     return installedInfo("lib:" + name, b, c) && !c.empty() && fs::exists(srcDir("lib:" + name));
@@ -1527,7 +1617,12 @@ static bool ensureDeps(json& data, bool reinstall) {
     json& deps = data["dependencies"];
     bool changed = false, ok = true;
 
-    for (const auto& lib : scanImportedLibs()) {
+    std::set<std::string> libsToAdd = scanImportedLibs(), ymmLibs;
+    std::vector<std::string> unresolved;
+    scanFileImports(ymmLibs, unresolved);
+    for (const auto& l : ymmLibs) libsToAdd.insert(l);
+    if (reinstall) for (const auto& u : unresolved) utils::warn(u + " is neither a file of this project nor an installed ymm library: it cannot be recorded in ymm.json. Install the library first (yenv install <name> or yenv install file://<path>).");
+    for (const auto& lib : libsToAdd) {
         if (deps.contains(lib)) continue;
         utils::info("Project imports " + lib + ", adding it to ymm.json dependencies.");
         std::string ref = "*";
@@ -1567,11 +1662,20 @@ static bool ensureDeps(json& data, bool reinstall) {
     return ok;
 }
 
-int handleInit(const std::vector<std::string>& args) {
+int handleInit(const std::vector<std::string>& args_in) {
+    if (wantsHelp("init", args_in)) return 0;
+    bool strict = false;
+    std::vector<std::string> args;
+    for (const auto& a : args_in) {
+        if (a == "--strict") strict = true;
+        else if (a.size() > 1 && a[0] == '-') { utils::error("Unknown option: " + a + ". See 'yenv init --help'."); return 1; }
+        else args.push_back(a);
+    }
     if (args.empty()) {
         utils::error("Missing project name. Try 'yenv init <project_name>'.");
         return 1;
     }
+    if (args.size() > 1) { utils::error("Too many arguments. See 'yenv init --help'."); return 1; }
 
     std::string projName = args[0];
     if (!utils::isValidName(projName)) {
@@ -1588,9 +1692,16 @@ int handleInit(const std::vector<std::string>& args) {
 
     // Create main.ymm
     std::ofstream mainFile(projName + "/src/main.ymm");
-    mainFile << "define function main():{\n";
-    mainFile << "    print(\"Hello, Ymm! Welcome to " << projName << "\")\n";
-    mainFile << "}\n";
+    if (strict) {
+        mainFile << "#mode=strict\n";
+        mainFile << "define function main() -> None: {\n";
+        mainFile << "    println(\"Hello, Ymm! Welcome to " << projName << "\")\n";
+        mainFile << "}\n";
+    } else {
+        mainFile << "define function main():{\n";
+        mainFile << "    print(\"Hello, Ymm! Welcome to " << projName << "\")\n";
+        mainFile << "}\n";
+    }
     mainFile.close();
 
     // Create ymm.json
@@ -1812,7 +1923,8 @@ static const char* kHelp[][2] = {
 "Linux: apt, dnf, pacman or zypper through sudo; macOS: brew (and xcode-select for the compiler); Windows:\n"
 "winget or choco (Visual Studio 2026 C++ Build Tools, next to an older Visual Studio, and CMake 4.2 or newer).\n"
 "'yenv install' does this by itself before each build; YENV_NO_SYSTEM_PACKAGES=1 turns it off."},
-{"init", "Usage: yenv init <name>\n\nCreates a new project folder with src/main.ymm and ymm.json."},
+{"init", "Usage: yenv init [--strict] <name>\n\nCreates a new project folder with src/main.ymm and ymm.json.\n  --strict   the program starts with #mode=strict and a typed main (define function main() -> None),\n             so it can be built natively; without it the program is dynamic."},
+{"test", "Usage: yenv test [<folder>]\n\nRuns tests/run.sh of the library or project in <folder> (default: the current folder) and exits with its\nexit status. Nothing else is done: the script decides what is tested."},
 {"uninstall",
 "Usage: yenv uninstall <component>...   (alias: yenv remove)\n"
 "\n"
@@ -1867,7 +1979,8 @@ void printHelp() {
     std::cout << "  outdated | check                 Shows installed vs remote commit per component; changes nothing.\n";
     std::cout << "  list                             Installed components, branch and commit.\n";
     std::cout << "  deps [part...]                   Installs the system packages the parts need (done by install too).\n";
-    std::cout << "  init <name>                      Initializes a new Ymm project.\n";
+    std::cout << "  init [--strict] <name>           Initializes a new Ymm project (--strict: a typed, natively buildable template).\n";
+    std::cout << "  test [folder]                    Runs tests/run.sh of a library or project and returns its exit status.\n";
     std::cout << "  delete <folder>                  Deletes a project (asks for its name first).\n";
     std::cout << "  build [mode]                     Builds the project (modes: dev, release, native = an executable).\n";
     std::cout << "  export                           Builds one executable that runs on machines without y--.\n";
@@ -2007,7 +2120,11 @@ int handleSubmit(const std::vector<std::string>& args) {
         if (!a.empty() && a[0] == '-') { utils::error("Unknown option: " + a); return 1; }
         dir = a;
     }
-    json man = readJsonFile(fs::path(dir) / "ylib.json");
+    json man;
+    if (fs::is_regular_file(fs::path(dir) / "ylib.json")) {
+        std::string why;
+        if (!parseJsonFile(fs::path(dir) / "ylib.json", man, why)) { utils::error(why); return 1; }
+    }
     if (!man.is_object()) { utils::error("No valid ylib.json in " + dir + ". A C++ library writes it: run a program that imports it with YMM_LIB_DESCRIBE=<folder>."); return 1; }
     int bad = 0;
     auto fail = [&](const std::string& m) { utils::error(m); bad++; };
@@ -2373,6 +2490,21 @@ int handleUninstall(const std::vector<std::string>& args_in) {
 }
 
 // Deletes a project folder: only one with a ymm.json, never a folder that holds the home folder or the yenv installation.
+int handleTest(const std::vector<std::string>& args) {
+    if (wantsHelp("test", args)) return 0;
+    std::string dir = ".";
+    for (const auto& a : args) {
+        if (a.size() > 1 && a[0] == '-') { utils::error("Unknown option: " + a + ". See 'yenv test --help'."); return 1; }
+        dir = a;
+    }
+    if (args.size() > 1) { utils::error("Too many arguments. See 'yenv test --help'."); return 1; }
+    if (!fs::is_regular_file(fs::path(dir) / "tests" / "run.sh")) { utils::error("No tests/run.sh in " + dir + "."); return 1; }
+    std::error_code ec;
+    fs::current_path(dir, ec);
+    if (ec) { utils::error("Cannot enter " + dir + ": " + ec.message()); return 1; }
+    return utils::runArgs({"bash", "tests/run.sh"});
+}
+
 int handleDelete(const std::vector<std::string>& args_in) {
     if (wantsHelp("delete", args_in)) return 0;
     std::vector<std::string> args = args_in;
@@ -2428,6 +2560,7 @@ int run(int argc, char** argv) {
         if (command == "install") { HomeLock lock(false); return handleInstall(args); }
         if (command == "uninstall" || command == "remove") { HomeLock lock(false); return handleUninstall(args); }
         if (command == "delete") return handleDelete(args);
+        if (command == "test") return handleTest(args);
         if (command == "init") return handleInit(args);
         if (command == "build") return handleBuild(args);
         if (command == "export") return handleExport(args);

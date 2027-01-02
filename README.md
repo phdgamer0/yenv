@@ -91,8 +91,9 @@ This fetches the latest `y---lang` repository, compiles it, caches the commit ha
 ### 2. Initializing a New Project
 ```bash
 yenv init my_awesome_project
+yenv init --strict my_strict_project      # the program starts with #mode=strict and a typed main, so it builds natively
 ```
-This creates a new folder containing:
+An option yenv does not know is an error (`yenv init --help` prints the help); it never creates a folder named like an option. This creates a new folder containing:
 - `src/main.ymm`: Your entry point.
 - `ymm.json`: The project manifest where `dependencies` lists the libraries `yenv install` fetches.
 
@@ -156,11 +157,20 @@ The library's `ylib.json` (name, version, kind, entry, ABI, dependencies, signat
 `libs/<name>.json` entry and the steps of the pull request; it opens nothing. `tests/index.sh <built y---lang>`
 checks all of this with a scratch HOME and file:// repositories.
 
+#### Installing from a folder, manifests, dependencies, tests
+- `yenv install file:///path/y-lib-x` installs the last **commit** of that repository and prints which one; when the working tree
+  has uncommitted changes it names the files (at most five) and says they are not installed. A C++ library announces
+  "Building N source files ... this can take some minutes" before the build starts.
+- An invalid `ylib.json` or `ymm.json` is reported with the file, line, column and what was expected.
+- A library whose `dependencies` names a library that is neither installed nor in the index stops with
+  `X needs Y: install Y first (yenv install file://...)`; a dependency that is in the index installs by itself.
+- `yenv test [folder]` runs `tests/run.sh` of the library or project and returns its exit status. `tests/fixes.sh [yenv]` tests
+  these things (no language build needed).
+
 ### 5b. Project dependencies (automatic)
 Inside a project, `yenv run`, `yenv build` and `yenv install` (no arguments) first scan the project's `.ymm` files
 (the entry point and every other `.ymm` below the project folder, except `build/` and dot folders) for library imports:
-`import X`, `import a, b from X`, `import * from X`. Comments (`~ ...`, `` `...` ``) and strings do not count; `import "file.ymm"`,
-stdlib modules (Math, Os, Time, ...) and modules that are local `.ymm` files are ignored.
+`import X`, `import a, b from X`, `import * from X`. Comments (`~ ...`, `` `...` ``) and strings do not count; stdlib modules (Math, Os, Time, ...) and modules that are local `.ymm` files are ignored.
 
 The module name is looked up in the library index (`~/.yenv/index`): a library named like the module in any case
 (`import Json` -> json, `import Tui` -> tui), or a library whose index entry lists the module in `modules`
@@ -168,6 +178,9 @@ The module name is looked up in the library index (`~/.yenv/index`): a library n
 not in it) the built-in table is used: Raylib, SDL (sdl3), Audio, Tui, Json, Crypto, OpenNN, QRgen, Ncurses,
 Http and Socket (httplib).
 
+- `import "x.ymm"` / `import A from "x.ymm"`: a file of the project needs nothing; when `x` is an installed ymm library
+  (`~/.yenv/lib/ymm/x`) it is recorded like any other library; any other one is reported by `yenv install` as an import
+  that cannot be recorded (install the library first).
 - A library that is imported but missing from `ymm.json` `dependencies` is added (a line says so); it is installed first
   if needed.
 - A dependency listed in `ymm.json` but not installed in `~/.yenv` is installed before the command continues.
